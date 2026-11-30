@@ -125,3 +125,35 @@ test "a message tells how many descriptors travel with it" {
         Some(message): expect(message.Descriptors == 0)
     }
 }
+
+test "a copied message keeps its header and body" {
+    var call = NewMethodCall("a.b", "/a", "a.b", "Do")
+    const created = NewEncoder()
+    match created {
+        None: panic("no encoder")
+        Some(encoder): {
+            var body = encoder
+            body.String("x")
+            expect(call.SetArguments("s", $body))
+        }
+    }
+    call.Serial = 7
+    call.Sender = ":1.2"
+    const copied = call.Copy()
+    match copied {
+        None: panic("no copy")
+        Some(copy): {
+            expect(copy.Serial == 7 && copy.Sender == ":1.2")
+            expect(copy.Member == "Do")
+            expect(copy.Signature == "s" && copy.IsCall())
+            const arguments = copy.Arguments()
+            match arguments {
+                None: panic("no arguments")
+                Some(decoder): {
+                    var reader = decoder
+                    expect(reader.String() == "x")
+                }
+            }
+        }
+    }
+}

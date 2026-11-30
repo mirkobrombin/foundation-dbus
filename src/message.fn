@@ -90,6 +90,31 @@ struct Message {
         .Some(NewDecoder($copy, self.BigEndian))
     }
 
+    // Returns a message of its own with the same header and body, for a
+    // message that must outlive the one it was read into. Nothing comes
+    // back when the body cannot be copied.
+    fn Copy(self) Option<own Message> {
+        const body = self.Body.Copy() else {
+            return .None
+        }
+        .Some(own Message {
+            Kind = self.Kind
+            Serial = self.Serial
+            ReplySerial = self.ReplySerial
+            Path = text.Copy(self.Path)
+            Interface = text.Copy(self.Interface)
+            Member = text.Copy(self.Member)
+            ErrorName = text.Copy(self.ErrorName)
+            Destination = text.Copy(self.Destination)
+            Sender = text.Copy(self.Sender)
+            Signature = text.Copy(self.Signature)
+            Descriptors = self.Descriptors
+            NoReply = self.NoReply
+            BigEndian = self.BigEndian
+            Body = body
+        })
+    }
+
     // Replaces the arguments with what encoder holds.
     fn SetArguments(&self, signature String, $encoder own Encoder) bool {
         var open = encoder

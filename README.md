@@ -4,7 +4,8 @@ A D-Bus client for Foundation, written in Foundation. It speaks the wire protoco
 socket and has no native code.
 
 - `Connect` opens a bus socket, authenticates with `EXTERNAL`, and says `Hello`.
-- `Send`, `Receive`, and `Call` exchange messages on a connection.
+- `Send`, `Receive`, and `Call` exchange messages on a connection; `Message.Copy` keeps one
+  past the buffer it was read into.
 - `RequestName` and `ConnectionUser` cover the two bus calls a service needs first.
 - `Encoder`, `Decoder`, and `SignatureCursor` marshal message bodies by signature.
 - `ValidObjectPath`, `ValidInterface`, and `ValidMember` check names by the rules of the
