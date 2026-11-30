@@ -2,6 +2,8 @@ package dbus
 
 import std.bytes
 
+extern c fn realBits(value f64) u64 as dbus_real_bits
+
 // Marks an open array so its byte length can be written when it closes.
 struct ArrayMark {
     lengthAt u64
@@ -92,6 +94,11 @@ struct Encoder {
             return
         }
         self.putInteger(18446744073709551615 - unsigned(-(value + 1)), 8)
+    }
+
+    // Writes a real number of 64 bits.
+    fn Double(&self, value f64) void {
+        self.putInteger(realBits(value), 8)
     }
 
     fn text(&self, value String) void {

@@ -2,6 +2,8 @@ package dbus
 
 import std.bytes
 
+extern c fn realOf(bits u64) f64 as dbus_real_of
+
 // Reads D-Bus values out of marshalled bytes.
 //
 // A failed read is remembered: later reads return zero values and Failed
@@ -98,6 +100,11 @@ struct Decoder {
     // Reads an unsigned 64 bit integer.
     fn Uint64(&self) u64 {
         self.integer(8)
+    }
+
+    // Reads a real number of 64 bits.
+    fn Double(&self) f64 {
+        realOf(self.integer(8))
     }
 
     // Reads a signed 16 bit integer.

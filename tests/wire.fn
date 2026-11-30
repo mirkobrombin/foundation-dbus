@@ -105,3 +105,22 @@ test "signatures are checked for complete types" {
     expect(!ValidSignature("a{s}"))
     expect(!ValidSignature("z"))
 }
+
+test "a real number keeps every bit through a round trip" {
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var writer = encoder
+            writer.Byte(1)
+            writer.Double(97.5)
+            writer.Double(-0.1)
+            expect(writer.Len() == 24)
+            var reader = NewDecoder(encoded($writer), false)
+            expect(reader.Byte() == 1)
+            expect(reader.Double() == 97.5)
+            expect(reader.Double() == -0.1)
+            expect(!reader.Failed())
+        }
+    }
+}
