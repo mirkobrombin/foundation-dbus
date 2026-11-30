@@ -1,0 +1,24 @@
+package dbus
+
+test "object paths follow the protocol" {
+    expect(ValidObjectPath("/") && ValidObjectPath("/a/B_9"))
+    expect(ValidObjectPath("/org/freedesktop/Accounts/User1000"))
+    expect(!ValidObjectPath("") && !ValidObjectPath("a"))
+    expect(!ValidObjectPath("/a/"))
+    expect(!ValidObjectPath("//a") && !ValidObjectPath("/a//b"))
+    expect(!ValidObjectPath("/a-b") && !ValidObjectPath("/é"))
+}
+
+test "interface names follow the protocol" {
+    expect(ValidInterface("a.b") && ValidInterface("org.freedesktop.DBus"))
+    expect(ValidInterface("_a.b9"))
+    expect(!ValidInterface("a") && !ValidInterface(".a.b"))
+    expect(!ValidInterface("a..b") && !ValidInterface("a.b."))
+    expect(!ValidInterface("a.9b") && !ValidInterface("a.b-c"))
+}
+
+test "member names follow the protocol" {
+    expect(ValidMember("Get") && ValidMember("_x9"))
+    expect(!ValidMember("") && !ValidMember("9a") && !ValidMember("a.b"))
+    expect(!ValidMember("a-b"))
+}

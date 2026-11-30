@@ -1,0 +1,81 @@
+package dbus
+
+import std.text
+
+fn memberByte(code u64) bool {
+    (code >= 48 && code <= 57) || (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) || code == 95
+}
+
+fn byteOf(value String, index u64) u64 {
+    const code = text.ByteAt(value, index) else {
+        return 0
+    }
+    u64.From(code)
+}
+
+// Reports whether every byte from start to end may stand in a member name.
+fn memberBytes(value String, start u64, end u64) bool {
+    var index = start
+    while index < end {
+        if !memberByte(byteOf(value, index)) return false
+        index += 1
+    }
+    true
+}
+
+// Reports whether a text is an object path: `/`, or elements of letters,
+// digits and `_`, each after a `/`.
+fn ValidObjectPath(value String) bool {
+    const size = text.ByteLen(value)
+    if size == 0 || byteOf(value, 0) != 47 return false
+    if size == 1 return true
+    if byteOf(value, size - 1) == 47 return false
+    var start u64 = 1
+    var index u64 = 1
+    while index <= size {
+        const ends = index == size || byteOf(value, index) == 47
+        if ends {
+            if index == start || !memberBytes(value, start, index) {
+                return false
+            }
+            start = index + 1
+        }
+        index += 1
+    }
+    true
+}
+
+// Reports whether a text is an interface or error name: two or more
+// elements of letters, digits and `_` with a `.` between them, none
+// starting with a digit, at most 255 bytes in all.
+fn ValidInterface(value String) bool {
+    const size = text.ByteLen(value)
+    if size == 0 || size > 255 return false
+    var elements = 0
+    var start u64 = 0
+    var index u64 = 0
+    while index <= size {
+        const ends = index == size || byteOf(value, index) == 46
+        if ends {
+            const first = byteOf(value, start)
+            const empty = index == start
+            if empty || (first >= 48 && first <= 57) return false
+            if !memberBytes(value, start, index) return false
+            elements += 1
+            start = index + 1
+        }
+        index += 1
+    }
+    elements >= 2
+}
+
+// Reports whether a text is a member name: letters, digits and `_`, not
+// starting with a digit, at most 255 bytes.
+fn ValidMember(value String) bool {
+    const size = text.ByteLen(value)
+    if size == 0 || size > 255 return false
+    const first = byteOf(value, 0)
+    if first >= 48 && first <= 57 return false
+    memberBytes(value, 0, size)
+}

@@ -7,6 +7,8 @@ socket and has no native code.
 - `Send`, `Receive`, and `Call` exchange messages on a connection.
 - `RequestName` and `ConnectionUser` cover the two bus calls a service needs first.
 - `Encoder`, `Decoder`, and `SignatureCursor` marshal message bodies by signature.
+- `ValidObjectPath`, `ValidInterface`, and `ValidMember` check names by the rules of the
+  protocol.
 
 ## Use
 
