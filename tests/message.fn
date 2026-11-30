@@ -90,3 +90,38 @@ test "a preamble with an unknown byte order is refused" {
         Some(preamble): fail("accepted")
     }
 }
+
+test "a message tells how many descriptors travel with it" {
+    var call = NewMethodCall(
+        "org.example.Service",
+        "/org/example",
+        "org.example.Service",
+        "Take"
+    )
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var body = encoder
+            body.Uint32(0)
+            expect(call.SetArguments("h", $body))
+        }
+    }
+    call.Descriptors = 1
+    const parsed = roundTrip(call, 3)
+    match parsed {
+        None: fail("the message did not parse")
+        Some(message): {
+            expect(message.Descriptors == 1)
+            expect(message.Signature == "h")
+        }
+    }
+    const plain = roundTrip(
+        NewMethodCall("org.example.Service", "/org/example", "", "Ping"),
+        4
+    )
+    match plain {
+        None: fail("the message did not parse")
+        Some(message): expect(message.Descriptors == 0)
+    }
+}

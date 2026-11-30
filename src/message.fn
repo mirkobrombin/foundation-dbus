@@ -40,6 +40,9 @@ struct Message {
     Sender String
     // Describes the types marshalled in `Body`.
     Signature String
+    // Counts the file descriptors that travel with the message. A value
+    // of kind `h` in the body is the position of one of them.
+    Descriptors u32
     // Tells the receiver that no reply is wanted.
     NoReply bool
     // Tells that `Body` is marshalled in big-endian order.
@@ -114,6 +117,7 @@ fn emptyMessage(kind MessageKind) own Message {
         Destination = ""
         Sender = ""
         Signature = ""
+        Descriptors = 0
         NoReply = false
         BigEndian = false
         Body = bytes.FromText("")
@@ -223,6 +227,12 @@ fn Marshal(message Message, serial u32) Option<own bytes.Bytes> {
             }
             textField(&header, 6, "s", message.Destination)
             textField(&header, 8, "g", message.Signature)
+            if message.Descriptors != 0 {
+                header.BeginStruct()
+                header.Byte(9)
+                header.Variant("u")
+                header.Uint32(message.Descriptors)
+            }
             header.EndArray(fields)
             header.Align(8)
             header.Raw(message.Body)
@@ -298,6 +308,10 @@ fn readField(&decoder Decoder, &message Message) void {
     const signature = decoder.Signature()
     if code == 5 && signature == "u" {
         message.ReplySerial = decoder.Uint32()
+        return
+    }
+    if code == 9 && signature == "u" {
+        message.Descriptors = decoder.Uint32()
         return
     }
     if code == 8 && signature == "g" {

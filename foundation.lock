@@ -1,4 +1,4 @@
 format foundation.lock/v1
-root dbus 0.1.1
+root dbus 0.1.2
 target linux
-foreign c dbus-native 0.1.1 path native abi c/v1 sha256:b7d667cf03098712d81d38652fb8bf154fbfb1056c5c3c833f31fa2a6755300d
+foreign c dbus-native 0.1.2 path native abi c/v1 sha256:b7d667cf03098712d81d38652fb8bf154fbfb1056c5c3c833f31fa2a6755300d
