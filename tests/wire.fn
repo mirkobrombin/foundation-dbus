@@ -1,0 +1,107 @@
+package dbus
+
+import std.bytes
+
+fn encoded($encoder own Encoder) own bytes.Bytes {
+    var open = encoder
+    const done = open.Finish()
+    match done {
+        Some(value): value
+        None: bytes.FromText("")
+    }
+}
+
+test "scalars keep their value and alignment through a round trip" {
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var writer = encoder
+            writer.Byte(7)
+            writer.Uint32(4000000000)
+            writer.Int32(-5)
+            writer.Int16(-2)
+            writer.Uint64(18446744073709551615)
+            writer.Int64(-9223372036854775807)
+            writer.Bool(true)
+            writer.String("ciao")
+            writer.Signature("a{sv}")
+            expect(writer.Len() == 52)
+            var reader = NewDecoder(encoded($writer), false)
+            expect(reader.Byte() == 7)
+            expect(reader.Uint32() == 4000000000)
+            expect(reader.Int32() == -5)
+            expect(reader.Int16() == -2)
+            expect(reader.Uint64() == 18446744073709551615)
+            expect(reader.Int64() == -9223372036854775807)
+            expect(reader.Bool())
+            expect(reader.String() == "ciao")
+            expect(reader.Signature() == "a{sv}")
+            expect(!reader.Failed())
+            expect(reader.Remaining() == 0)
+        }
+    }
+}
+
+test "an array records its byte length and reads back element by element" {
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var writer = encoder
+            const mark = writer.BeginArray(4)
+            writer.String("uno")
+            writer.String("due")
+            writer.EndArray(mark)
+            writer.Byte(9)
+            var reader = NewDecoder(encoded($writer), false)
+            const end = reader.BeginArray(4)
+            expect(reader.More(end))
+            expect(reader.String() == "uno")
+            expect(reader.String() == "due")
+            expect(!reader.More(end))
+            expect(reader.Byte() == 9)
+            expect(!reader.Failed())
+        }
+    }
+}
+
+test "reading past the end fails instead of inventing data" {
+    var reader = NewDecoder(bytes.FromText("ab"), false)
+    discard reader.Uint32()
+    expect(reader.Failed())
+}
+
+test "skip steps over any complete value" {
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var writer = encoder
+            writer.BeginStruct()
+            writer.String("chiave")
+            writer.Variant("u")
+            writer.Uint32(11)
+            const mark = writer.BeginArray(8)
+            writer.Uint64(1)
+            writer.Uint64(2)
+            writer.EndArray(mark)
+            writer.Byte(3)
+            var reader = NewDecoder(encoded($writer), false)
+            reader.Skip("(sv)")
+            reader.Skip("at")
+            expect(reader.Byte() == 3)
+            expect(!reader.Failed())
+        }
+    }
+}
+
+test "signatures are checked for complete types" {
+    expect(ValidSignature(""))
+    expect(ValidSignature("ssa{sv}(iu)"))
+    expect(!ValidSignature("a"))
+    expect(!ValidSignature("(s"))
+    expect(!ValidSignature("{ss}x)"))
+    expect(!ValidSignature("a{s}"))
+    expect(!ValidSignature("z"))
+}

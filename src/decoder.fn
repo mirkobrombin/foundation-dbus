@@ -1,0 +1,294 @@
+package dbus
+
+import std.bytes
+
+// Reads D-Bus values out of marshalled bytes.
+//
+// A failed read is remembered: later reads return zero values and Failed
+// reports it, so a sequence of reads needs one check.
+struct Decoder {
+    data own bytes.Bytes
+    length u64
+    position u64
+    bigEndian bool
+    failed bool
+
+    // Reports whether any read ran past the end or met invalid data.
+    fn Failed(self) bool {
+        self.failed
+    }
+
+    // Reports the offset of the next byte to read.
+    fn Position(self) u64 {
+        self.position
+    }
+
+    // Reports the bytes left to read.
+    fn Remaining(self) u64 {
+        self.length - self.position
+    }
+
+    fn take(&self) u64 {
+        if self.failed return 0
+        if self.position >= self.length {
+            self.failed = true
+            return 0
+        }
+        const value = self.data.At(self.position) else {
+            self.failed = true
+            return 0
+        }
+        self.position += 1
+        value
+    }
+
+    // Skips padding up to a multiple of boundary.
+    fn Align(&self, boundary u64) void {
+        while self.position % boundary != 0 && !self.failed {
+            discard self.take()
+        }
+    }
+
+    fn integer(&self, width u64) u64 {
+        self.Align(width)
+        var value u64 = 0
+        var index u64 = 0
+        while index < width {
+            const next = self.take()
+            if self.bigEndian {
+                value = (value << 8) | next
+            } else {
+                value = value | (next << (index * 8))
+            }
+            index += 1
+        }
+        value
+    }
+
+    // Reads one unsigned byte.
+    fn Byte(&self) u8 {
+        narrow8(self.take())
+    }
+
+    // Reads a boolean, four bytes on the wire.
+    fn Bool(&self) bool {
+        const value = self.integer(4)
+        if value > 1 {
+            self.failed = true
+        }
+        value == 1
+    }
+
+    // Reads an unsigned 16 bit integer.
+    fn Uint16(&self) u16 {
+        const value = u16.From(self.integer(2)) else {
+            return 0
+        }
+        value
+    }
+
+    // Reads an unsigned 32 bit integer.
+    fn Uint32(&self) u32 {
+        const value = u32.From(self.integer(4)) else {
+            return 0
+        }
+        value
+    }
+
+    // Reads an unsigned 64 bit integer.
+    fn Uint64(&self) u64 {
+        self.integer(8)
+    }
+
+    // Reads a signed 16 bit integer.
+    fn Int16(&self) i16 {
+        const value = i16.From(signed(self.integer(2), 32768, 65536)) else {
+            return 0
+        }
+        value
+    }
+
+    // Reads a signed 32 bit integer.
+    fn Int32(&self) i32 {
+        const wide = signed(self.integer(4), 2147483648, 4294967296)
+        const value = i32.From(wide) else {
+            return 0
+        }
+        value
+    }
+
+    // Reads a signed 64 bit integer.
+    fn Int64(&self) i64 {
+        const value = self.integer(8)
+        if value < 9223372036854775808 return signedSmall(value)
+        - signedSmall(18446744073709551615 - value) - 1
+    }
+
+    fn text(&self, size u64) String {
+        if self.failed return ""
+        if size > self.length - self.position {
+            self.failed = true
+            return ""
+        }
+        const part = self.data.Slice(self.position, self.position + size) else {
+            self.failed = true
+            return ""
+        }
+        const value = part.Text() else {
+            self.failed = true
+            return ""
+        }
+        self.position += size
+        if self.take() != 0 {
+            self.failed = true
+        }
+        value
+    }
+
+    // Reads a length-prefixed UTF-8 string.
+    fn String(&self) String {
+        const size = self.integer(4)
+        self.text(size)
+    }
+
+    // Reads an object path.
+    fn ObjectPath(&self) String {
+        self.String()
+    }
+
+    // Reads a type signature.
+    fn Signature(&self) String {
+        const size = self.take()
+        self.text(size)
+    }
+
+    // Opens an array and returns the offset where it ends.
+    fn BeginArray(&self, elementAlignment u64) u64 {
+        const size = self.integer(4)
+        self.Align(elementAlignment)
+        if self.failed return self.position
+        if size > self.length - self.position {
+            self.failed = true
+            return self.position
+        }
+        self.position + size
+    }
+
+    // Reports whether an array opened by BeginArray has more elements.
+    fn More(self, end u64) bool {
+        !self.failed && self.position < end
+    }
+
+    // Starts a struct or a dictionary entry.
+    fn BeginStruct(&self) void {
+        self.Align(8)
+    }
+
+    // Moves to an absolute offset, such as the end of an array.
+    fn Seek(&self, offset u64) void {
+        if offset > self.length {
+            self.failed = true
+            return
+        }
+        self.position = offset
+    }
+
+    // Skips one complete value of the given single type signature.
+    fn Skip(&self, signature String) void {
+        var cursor = signatureCursor(signature)
+        self.skipOne(&cursor)
+        if cursor.failed {
+            self.failed = true
+        }
+    }
+
+    fn skipOne(&self, &cursor SignatureCursor) void {
+        if self.failed || cursor.failed return
+        const code = cursor.Next()
+        const width = fixedWidth(code)
+        if width == 1 {
+            discard self.take()
+            return
+        }
+        if width != 0 {
+            discard self.integer(width)
+            return
+        }
+        self.skipVariable(code, &cursor)
+    }
+
+    fn skipVariable(&self, code u64, &cursor SignatureCursor) void {
+        if code == codeString() || code == codeObjectPath() {
+            discard self.String()
+            return
+        }
+        if code == codeSignature() {
+            discard self.Signature()
+            return
+        }
+        if code == codeVariant() {
+            const inner = self.Signature()
+            self.Skip(inner)
+            return
+        }
+        if code == codeArray() {
+            const element = cursor.Single()
+            const end = self.BeginArray(alignmentOf(element))
+            self.Seek(end)
+            return
+        }
+        if code == codeStructOpen() || code == codeDictOpen() {
+            self.skipMembers(closingCode(code), &cursor)
+            return
+        }
+        self.failed = true
+    }
+
+    fn skipMembers(&self, close u64, &cursor SignatureCursor) void {
+        self.BeginStruct()
+        while !cursor.failed && cursor.Peek() != close {
+            self.skipOne(&cursor)
+            if self.failed return
+        }
+        discard cursor.Next()
+    }
+}
+
+fn narrow8(value u64) u8 {
+    const narrowed = u8.From(value) else {
+        return 0
+    }
+    narrowed
+}
+
+fn signedSmall(value u64) i64 {
+    const converted = i64.From(value) else {
+        return 0
+    }
+    converted
+}
+
+fn signed(value u64, half u64, modulus i64) i64 {
+    if value < half return signedSmall(value)
+    signedSmall(value) - modulus
+}
+
+// Creates a decoder over marshalled bytes.
+fn NewDecoder($data own bytes.Bytes, bigEndian bool) own Decoder {
+    const length = data.Len() else {
+        return own Decoder {
+            data = data
+            length = 0
+            position = 0
+            bigEndian = bigEndian
+            failed = true
+        }
+    }
+    own Decoder {
+        data = data
+        length = length
+        position = 0
+        bigEndian = bigEndian
+        failed = false
+    }
+}

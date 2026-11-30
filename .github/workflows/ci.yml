@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install Foundation SDK
+        uses: mirkobrombin/setup-foundation@b5c53478b1353a7138d07eb72bd785d2f309b5d3
+        with:
+          foundation-version: 1.0.0
+
+      - name: Verify source
+        run: |
+          foundationc package resolve . --target linux
+          foundationc imports --check .
+          foundationc format --check .
+          foundationc package check . --target linux
+          foundationc lint .
+          foundationc test .

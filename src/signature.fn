@@ -1,0 +1,212 @@
+package dbus
+
+import std.text
+
+// Walks a D-Bus type signature one complete type at a time.
+struct SignatureCursor {
+    value String
+    position u64
+    failed bool
+
+    // Reports whether every type was consumed.
+    fn Done(self) bool {
+        self.position >= text.ByteLen(self.value)
+    }
+
+    // Returns the next type code without consuming it, or 0 at the end.
+    fn Peek(self) u64 {
+        if self.Done() return 0
+        const code = text.ByteAt(self.value, self.position) else {
+            return 0
+        }
+        code
+    }
+
+    // Consumes and returns the next type code.
+    fn Next(&self) u64 {
+        const code = self.Peek()
+        if code == 0 {
+            self.failed = true
+            return 0
+        }
+        self.position += 1
+        code
+    }
+
+    // Consumes one complete type and returns its signature.
+    fn Single(&self) String {
+        const start = self.position
+        self.pass(0)
+        if self.failed return ""
+        const part = text.Slice(self.value, start, self.position) else {
+            self.failed = true
+            return ""
+        }
+        part
+    }
+
+    fn pass(&self, depth u64) void {
+        if depth > 64 {
+            self.failed = true
+            return
+        }
+        const code = self.Next()
+        if self.failed return
+        if code == codeArray() {
+            self.pass(depth + 1)
+            return
+        }
+        if code == codeStructOpen() || code == codeDictOpen() {
+            self.passMembers(code, depth)
+            return
+        }
+        if fixedWidth(code) == 0 && !textCode(code) && code != codeVariant() {
+            self.failed = true
+        }
+    }
+
+    fn passMembers(&self, open u64, depth u64) void {
+        const close = closingCode(open)
+        var members u64 = 0
+        while !self.failed && self.Peek() != close {
+            self.pass(depth + 1)
+            members += 1
+        }
+        discard self.Next()
+        if members == 0 || (open == codeDictOpen() && members != 2) {
+            self.failed = true
+        }
+    }
+}
+
+fn codeByte() u64 {
+    121
+}
+
+fn codeBool() u64 {
+    98
+}
+
+fn codeInt16() u64 {
+    110
+}
+
+fn codeUint16() u64 {
+    113
+}
+
+fn codeInt32() u64 {
+    105
+}
+
+fn codeUint32() u64 {
+    117
+}
+
+fn codeInt64() u64 {
+    120
+}
+
+fn codeUint64() u64 {
+    116
+}
+
+fn codeDouble() u64 {
+    100
+}
+
+fn codeString() u64 {
+    115
+}
+
+fn codeObjectPath() u64 {
+    111
+}
+
+fn codeSignature() u64 {
+    103
+}
+
+fn codeUnixFD() u64 {
+    104
+}
+
+fn codeVariant() u64 {
+    118
+}
+
+fn codeArray() u64 {
+    97
+}
+
+fn codeStructOpen() u64 {
+    40
+}
+
+fn codeStructClose() u64 {
+    41
+}
+
+fn codeDictOpen() u64 {
+    123
+}
+
+fn codeDictClose() u64 {
+    125
+}
+
+
+fn closingCode(open u64) u64 {
+    if open == codeStructOpen() return codeStructClose()
+    codeDictClose()
+}
+
+// Returns the marshalled size of a fixed-width type code, or 0 for the others.
+fn fixedWidth(code u64) u64 {
+    if code == codeByte() return 1
+    if code == codeInt16() || code == codeUint16() return 2
+    if code == codeBool() || code == codeUnixFD() return 4
+    if code == codeInt32() || code == codeUint32() return 4
+    if code == codeInt64() || code == codeUint64() return 8
+    if code == codeDouble() return 8
+    0
+}
+
+fn textCode(code u64) bool {
+    code == codeString() || code == codeObjectPath() || code == codeSignature()
+}
+
+fn signatureCursor(value String) SignatureCursor {
+    SignatureCursor { value = text.Copy(value) position = 0 failed = false }
+}
+
+// Creates a cursor over a signature.
+fn NewSignatureCursor(value String) SignatureCursor {
+    signatureCursor(value)
+}
+
+// Reports whether value is a well-formed signature of complete types.
+fn ValidSignature(value String) bool {
+    if text.ByteLen(value) > 255 return false
+    var cursor = signatureCursor(value)
+    while !cursor.Done() && !cursor.failed {
+        discard cursor.Single()
+    }
+    !cursor.failed
+}
+
+fn alignmentOf(signature String) u64 {
+    const code = text.ByteAt(signature, 0) else {
+        return 1
+    }
+    const width = fixedWidth(code)
+    if width != 0 return width
+    if code == codeSignature() || code == codeVariant() return 1
+    if code == codeStructOpen() || code == codeDictOpen() return 8
+    4
+}
+
+// Returns the alignment of the first type of a signature.
+fn AlignmentOf(signature String) u64 {
+    alignmentOf(signature)
+}

@@ -1,0 +1,60 @@
+# dbus
+
+A D-Bus client for Foundation, written in Foundation. It speaks the wire protocol over a Unix
+socket and has no native code.
+
+- `Connect` opens a bus socket, authenticates with `EXTERNAL`, and says `Hello`.
+- `Send`, `Receive`, and `Call` exchange messages on a connection.
+- `RequestName` and `ConnectionUser` cover the two bus calls a service needs first.
+- `Encoder`, `Decoder`, and `SignatureCursor` marshal message bodies by signature.
+
+## Use
+
+```
+dependency dbus 0.1.0 registry foundation
+```
+
+```foundation
+import dbus
+
+task serve() i32 {
+    const connecting = spawn dbus.Connect(dbus.SystemBusPath())
+    const connected = $connecting.wait()
+    const connection = connected else {
+        return 1
+    }
+    const requesting = spawn dbus.RequestName($connection, "org.example.Service", dbus.DoNotQueue())
+    const outcome = $requesting.wait()
+    const dbus.Outcome { Connection Value } = outcome
+    discard Connection
+    const reply = Value else {
+        return 1
+    }
+    match reply {
+        PrimaryOwner: 0
+        _: 1
+    }
+}
+```
+
+Every task that takes a connection hands it back in its `Outcome`, together with the value or the
+error, so one owner holds the socket at a time.
+
+## Limits
+
+Messages are little-endian on the way out and either order on the way in. File descriptor passing
+and the `DBUS_COOKIE_SHA1` mechanism are not implemented. A message is at most `MaxMessage()` bytes.
+
+## Develop
+
+```sh
+foundationc package resolve .
+foundationc test .
+foundationc lint .
+```
+
+The package follows the strict profile of the Foundation Code Standard.
+
+## License
+
+MIT OR Apache-2.0.

@@ -1,0 +1,201 @@
+package dbus
+
+import std.bytes
+
+// Marks an open array so its byte length can be written when it closes.
+struct ArrayMark {
+    lengthAt u64
+    startAt u64
+}
+
+// Marshals D-Bus values in little-endian order.
+//
+// A failed write is remembered and reported by Finish, so a sequence of
+// writes needs one check instead of one per value.
+struct Encoder {
+    builder own bytes.Builder
+    failed bool
+
+    // Reports the number of bytes written so far.
+    fn Len(self) u64 {
+        const length = self.builder.Len() else {
+            return 0
+        }
+        length
+    }
+
+    fn put(&self, value u64) void {
+        if self.failed return
+        self.builder.WriteByte(value) else {
+            self.failed = true
+            return
+        }
+    }
+
+    fn putInteger(&self, value u64, width u64) void {
+        self.Align(width)
+        var index u64 = 0
+        var rest = value
+        while index < width {
+            self.put(rest & 255)
+            rest = rest >> 8
+            index += 1
+        }
+    }
+
+    // Pads with zero bytes up to a multiple of boundary.
+    fn Align(&self, boundary u64) void {
+        while self.Len() % boundary != 0 && !self.failed {
+            self.put(0)
+        }
+    }
+
+    // Writes one unsigned byte.
+    fn Byte(&self, value u8) void {
+        self.put(u64.From(value))
+    }
+
+    // Writes a boolean, four bytes on the wire.
+    fn Bool(&self, value bool) void {
+        self.putInteger(1 if value else 0, 4)
+    }
+
+    // Writes an unsigned 16 bit integer.
+    fn Uint16(&self, value u16) void {
+        self.putInteger(u64.From(value), 2)
+    }
+
+    // Writes an unsigned 32 bit integer.
+    fn Uint32(&self, value u32) void {
+        self.putInteger(u64.From(value), 4)
+    }
+
+    // Writes an unsigned 64 bit integer.
+    fn Uint64(&self, value u64) void {
+        self.putInteger(value, 8)
+    }
+
+    // Writes a signed 16 bit integer.
+    fn Int16(&self, value i16) void {
+        self.putInteger(twoComplement(i64.From(value), 65536), 2)
+    }
+
+    // Writes a signed 32 bit integer.
+    fn Int32(&self, value i32) void {
+        self.putInteger(twoComplement(i64.From(value), 4294967296), 4)
+    }
+
+    // Writes a signed 64 bit integer.
+    fn Int64(&self, value i64) void {
+        if value >= 0 {
+            self.putInteger(unsigned(value), 8)
+            return
+        }
+        self.putInteger(18446744073709551615 - unsigned(-(value + 1)), 8)
+    }
+
+    fn text(&self, value String) void {
+        if self.failed return
+        const content = bytes.FromText(value)
+        self.builder.Write(content) else {
+            self.failed = true
+            return
+        }
+    }
+
+    // Writes a length-prefixed UTF-8 string.
+    fn String(&self, value String) void {
+        self.putInteger(u64.From(len(value)), 4)
+        self.text(value)
+        self.put(0)
+    }
+
+    // Writes an object path.
+    fn ObjectPath(&self, value String) void {
+        self.String(value)
+    }
+
+    // Writes a type signature.
+    fn Signature(&self, value String) void {
+        self.put(u64.From(len(value)))
+        self.text(value)
+        self.put(0)
+    }
+
+    // Opens an array whose elements align to elementAlignment.
+    fn BeginArray(&self, elementAlignment u64) ArrayMark {
+        self.Align(4)
+        const lengthAt = self.Len()
+        self.putInteger(0, 4)
+        self.Align(elementAlignment)
+        ArrayMark { lengthAt = lengthAt startAt = self.Len() }
+    }
+
+    // Closes an array opened by BeginArray.
+    fn EndArray(&self, mark ArrayMark) void {
+        if self.failed return
+        var rest = self.Len() - mark.startAt
+        var index u64 = 0
+        while index < 4 {
+            self.builder.SetByte(mark.lengthAt + index, rest & 255) else {
+                self.failed = true
+                return
+            }
+            rest = rest >> 8
+            index += 1
+        }
+    }
+
+    // Starts a struct or a dictionary entry.
+    fn BeginStruct(&self) void {
+        self.Align(8)
+    }
+
+    // Starts a variant holding one value of the given signature.
+    fn Variant(&self, signature String) void {
+        self.Signature(signature)
+    }
+
+    // Appends bytes that are already marshalled.
+    fn Raw(&self, value bytes.Bytes) void {
+        if self.failed return
+        self.builder.Write(value) else {
+            self.failed = true
+            return
+        }
+    }
+
+    // Returns the marshalled bytes, or None when a write failed.
+    fn Finish(&self) Option<own bytes.Bytes> {
+        if self.failed return .None
+        const done = self.builder.Finish() else {
+            return .None
+        }
+        .Some(done)
+    }
+}
+
+fn unsigned(value i64) u64 {
+    const converted = u64.From(value) else {
+        return 0
+    }
+    converted
+}
+
+fn twoComplement(value i64, modulus i64) u64 {
+    if value >= 0 return unsigned(value)
+    unsigned(modulus + value)
+}
+
+// Largest message the D-Bus specification allows.
+fn MaxMessage() u64 {
+    134217728
+}
+
+// Creates an empty encoder.
+fn NewEncoder() Option<own Encoder> {
+    const builder = bytes.NewBuilder(MaxMessage()) else {
+        return .None
+    }
+    .Some(own Encoder { builder = builder failed = false })
+}

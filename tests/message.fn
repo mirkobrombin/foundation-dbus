@@ -1,0 +1,92 @@
+package dbus
+
+import std.bytes
+
+fn roundTrip(message Message, serial u32) Option<own Message> {
+    const wire = Marshal(message, serial)
+    match wire {
+        None: .None
+        Some(data): {
+            const head = data.Slice(0, 16) else {
+                return .None
+            }
+            const size = data.Len() else {
+                return .None
+            }
+            const rest = data.Slice(16, size) else {
+                return .None
+            }
+            const preamble = ParsePreamble($head)
+            match preamble {
+                None: .None
+                Some(start): Parse(start, $rest)
+            }
+        }
+    }
+}
+
+test "a method call keeps its header fields and arguments on the wire" {
+    var call = NewMethodCall(
+        "org.example.Parent1",
+        "/org/example/Parent1",
+        "org.example.Parent1",
+        "SetPolicy"
+    )
+    const created = NewEncoder()
+    match created {
+        None: fail("no encoder")
+        Some(encoder): {
+            var body = encoder
+            body.String("laura")
+            body.String("[Apps]\n")
+            expect(call.SetArguments("ss", $body))
+        }
+    }
+    const parsed = roundTrip(call, 7)
+    match parsed {
+        None: fail("the message did not parse")
+        Some(message): {
+            expect(message.Serial == 7)
+            expect(message.Path == "/org/example/Parent1")
+            expect(message.Interface == "org.example.Parent1")
+            expect(message.Member == "SetPolicy")
+            expect(message.Destination == "org.example.Parent1")
+            expect(message.Signature == "ss")
+            const arguments = message.Arguments()
+            match arguments {
+                None: fail("no arguments")
+                Some(decoder): {
+                    var reader = decoder
+                    expect(reader.String() == "laura")
+                    expect(reader.String() == "[Apps]\n")
+                    expect(!reader.Failed())
+                }
+            }
+        }
+    }
+}
+
+test "an error reply names the call it answers" {
+    var call = NewMethodCall("a.b", "/a", "a.b", "M")
+    call.Serial = 41
+    call.Sender = ":1.9"
+    const failure = NewFailure(call, "a.b.Error.Invalid", "no")
+    const parsed = roundTrip(failure, 3)
+    match parsed {
+        None: fail("the message did not parse")
+        Some(message): {
+            expect(message.ReplySerial == 41)
+            expect(message.Destination == ":1.9")
+            expect(message.ErrorName == "a.b.Error.Invalid")
+            expect(message.Signature == "s")
+        }
+    }
+}
+
+test "a preamble with an unknown byte order is refused" {
+    const parsed = ParsePreamble(bytes.FromText("x234567890123456"))
+    match parsed {
+        None: pass()
+        Some(preamble): fail("accepted")
+    }
+}

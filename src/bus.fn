@@ -1,0 +1,120 @@
+package dbus
+
+fn busCall(member String) own Message {
+    NewMethodCall(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        member
+    )
+}
+
+// Tells how the bus answered a request to own a well-known name.
+enum NameReply {
+    // This connection now owns the name.
+    PrimaryOwner
+    // The request waits behind the current owner.
+    InQueue
+    // Another connection owns the name and the request did not queue.
+    Exists
+    // This connection already owned the name.
+    AlreadyOwner
+}
+
+// Flag for `RequestName`: fail instead of waiting behind the owner.
+fn DoNotQueue() u32 {
+    4
+}
+
+fn nameReply(code u32) Result<NameReply, Error> {
+    if code == 1 return .Ok(.PrimaryOwner)
+    if code == 2 return .Ok(.InQueue)
+    if code == 3 return .Ok(.Exists)
+    if code == 4 return .Ok(.AlreadyOwner)
+    .Err(.Protocol)
+}
+
+fn unsignedReply(reply Message) Result<u32, Error> {
+    if !reply.IsReturn() return .Err(.Rejected)
+    const arguments = reply.Arguments()
+    match arguments {
+        None: .Err(.Protocol)
+        Some(decoder): {
+            var reader = decoder
+            const value = reader.Uint32()
+            if reader.Failed() return .Err(.Protocol)
+            .Ok(value)
+        }
+    }
+}
+
+// Asks the bus for a well-known name.
+task RequestName(
+    $connection own Connection,
+    $name String,
+    flags u32
+) Outcome<NameReply> {
+    var call = busCall("RequestName")
+    const created = NewEncoder()
+    match created {
+        None: Outcome<NameReply> {
+            Connection = .Some(connection)
+            Value = .Err(.Invalid)
+        }
+        Some(encoder): {
+            var body = encoder
+            body.String(name)
+            body.Uint32(flags)
+            discard call.SetArguments("su", $body)
+            const calling = spawn Call($connection, $call)
+            const outcome = $calling.wait()
+            const Outcome { Connection Value } = outcome
+            const reply = Value else error {
+                return Outcome<NameReply> {
+                    Connection = Connection
+                    Value = .Err(error)
+                }
+            }
+            const code = unsignedReply(reply) else error {
+                return Outcome<NameReply> {
+                    Connection = Connection
+                    Value = .Err(error)
+                }
+            }
+            Outcome<NameReply> {
+                Connection = Connection
+                Value = nameReply(code)
+            }
+        }
+    }
+}
+
+// Asks the bus which Unix user owns a connection.
+task ConnectionUser($connection own Connection, $name String) Outcome<u32> {
+    var call = busCall("GetConnectionUnixUser")
+    const created = NewEncoder()
+    match created {
+        None: Outcome<u32> {
+            Connection = .Some(connection)
+            Value = .Err(.Invalid)
+        }
+        Some(encoder): {
+            var body = encoder
+            body.String(name)
+            discard call.SetArguments("s", $body)
+            const calling = spawn Call($connection, $call)
+            const outcome = $calling.wait()
+            const Outcome { Connection Value } = outcome
+            const reply = Value else error {
+                return Outcome<u32> {
+                    Connection = Connection
+                    Value = .Err(error)
+                }
+            }
+            Outcome<u32> {
+                Connection = Connection
+                Value = unsignedReply(reply)
+            }
+        }
+    }
+}

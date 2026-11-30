@@ -1,0 +1,371 @@
+package dbus
+
+import std.bytes
+import std.text
+
+// Names the four D-Bus message types.
+enum MessageKind {
+    // Asks an object to run a method.
+    MethodCall
+    // Carries the result of a method call.
+    MethodReturn
+    // Reports that a method call failed.
+    Failure
+    // Announces an event to whoever subscribed.
+    Signal
+}
+
+// One D-Bus message with its header fields and marshalled body.
+//
+// An absent header field is an empty String, and `ReplySerial` is 0 when the
+// message answers nothing.
+struct Message {
+    // Tells how the receiver must treat the message.
+    Kind MessageKind
+    // Identifies the message on its connection; assigned when it is sent.
+    Serial u32
+    // Holds the serial of the call this message answers.
+    ReplySerial u32
+    // Names the object the message is for or comes from.
+    Path String
+    // Names the interface of the member.
+    Interface String
+    // Names the method or signal.
+    Member String
+    // Names the error of a `Failure` message.
+    ErrorName String
+    // Names the connection the message is for.
+    Destination String
+    // Names the connection that sent the message, as the bus filled it in.
+    Sender String
+    // Describes the types marshalled in `Body`.
+    Signature String
+    // Tells the receiver that no reply is wanted.
+    NoReply bool
+    // Tells that `Body` is marshalled in big-endian order.
+    BigEndian bool
+    // Holds the marshalled arguments.
+    Body own bytes.Bytes
+
+    // Reports whether this is a method call.
+    fn IsCall(self) bool {
+        match self.Kind {
+            MethodCall: true
+            _: false
+        }
+    }
+
+    // Reports whether this is a successful reply.
+    fn IsReturn(self) bool {
+        match self.Kind {
+            MethodReturn: true
+            _: false
+        }
+    }
+
+    // Reports whether this is an error reply.
+    fn IsFailure(self) bool {
+        match self.Kind {
+            Failure: true
+            _: false
+        }
+    }
+
+    // Reports whether this is a signal.
+    fn IsSignal(self) bool {
+        match self.Kind {
+            Signal: true
+            _: false
+        }
+    }
+
+    // Returns a decoder positioned at the first argument.
+    fn Arguments(self) Option<own Decoder> {
+        const copy = self.Body.Copy() else {
+            return .None
+        }
+        .Some(NewDecoder($copy, self.BigEndian))
+    }
+
+    // Replaces the arguments with what encoder holds.
+    fn SetArguments(&self, signature String, $encoder own Encoder) bool {
+        var open = encoder
+        const body = open.Finish()
+        match body {
+            None: false
+            Some(value): {
+                self.Signature = text.Copy(signature)
+                self.Body = value
+                true
+            }
+        }
+    }
+}
+
+fn emptyMessage(kind MessageKind) own Message {
+    own Message {
+        Kind = kind
+        Serial = 0
+        ReplySerial = 0
+        Path = ""
+        Interface = ""
+        Member = ""
+        ErrorName = ""
+        Destination = ""
+        Sender = ""
+        Signature = ""
+        NoReply = false
+        BigEndian = false
+        Body = bytes.FromText("")
+    }
+}
+
+// Creates a method call with no arguments.
+fn NewMethodCall(
+    destination String,
+    path String,
+    interface String,
+    member String
+) own Message {
+    var message = emptyMessage(.MethodCall)
+    message.Destination = text.Copy(destination)
+    message.Path = text.Copy(path)
+    message.Interface = text.Copy(interface)
+    message.Member = text.Copy(member)
+    message
+}
+
+// Creates a signal with no arguments.
+fn NewSignal(path String, interface String, member String) own Message {
+    var message = emptyMessage(.Signal)
+    message.Path = text.Copy(path)
+    message.Interface = text.Copy(interface)
+    message.Member = text.Copy(member)
+    message
+}
+
+// Creates the empty successful reply to a call.
+fn NewReturn(call Message) own Message {
+    var message = emptyMessage(.MethodReturn)
+    message.ReplySerial = call.Serial
+    message.Destination = text.Copy(call.Sender)
+    message
+}
+
+// Creates the error reply to a call, carrying one explanatory String.
+fn NewFailure(call Message, name String, reason String) own Message {
+    var message = emptyMessage(.Failure)
+    message.ReplySerial = call.Serial
+    message.Destination = text.Copy(call.Sender)
+    message.ErrorName = text.Copy(name)
+    const created = NewEncoder()
+    match created {
+        None: message
+        Some(encoder): {
+            var body = encoder
+            body.String(reason)
+            discard message.SetArguments("s", $body)
+            message
+        }
+    }
+}
+
+fn kindCode(kind MessageKind) u8 {
+    match kind {
+        MethodCall: 1
+        MethodReturn: 2
+        Failure: 3
+        Signal: 4
+    }
+}
+
+fn textField(&encoder Encoder, code u8, signature String, value String) void {
+    if !value return
+    encoder.BeginStruct()
+    encoder.Byte(code)
+    encoder.Variant(signature)
+    if signature == "g" {
+        encoder.Signature(value)
+        return
+    }
+    encoder.String(value)
+}
+
+// Marshals a message for the wire under the given serial.
+fn Marshal(message Message, serial u32) Option<own bytes.Bytes> {
+    const bodyLength = message.Body.Len() else {
+        return .None
+    }
+    const bodySize = u32.From(bodyLength) else {
+        return .None
+    }
+    const created = NewEncoder()
+    match created {
+        None: .None
+        Some(encoder): {
+            var header = encoder
+            header.Byte(108)
+            header.Byte(kindCode(message.Kind))
+            header.Byte(1 if message.NoReply else 0)
+            header.Byte(1)
+            header.Uint32(bodySize)
+            header.Uint32(serial)
+            const fields = header.BeginArray(8)
+            textField(&header, 1, "o", message.Path)
+            textField(&header, 2, "s", message.Interface)
+            textField(&header, 3, "s", message.Member)
+            textField(&header, 4, "s", message.ErrorName)
+            if message.ReplySerial != 0 {
+                header.BeginStruct()
+                header.Byte(5)
+                header.Variant("u")
+                header.Uint32(message.ReplySerial)
+            }
+            textField(&header, 6, "s", message.Destination)
+            textField(&header, 8, "g", message.Signature)
+            header.EndArray(fields)
+            header.Align(8)
+            header.Raw(message.Body)
+            header.Finish()
+        }
+    }
+}
+
+// Describes the fixed start of a message: how many more bytes follow it.
+struct Preamble {
+    // Tells that the message is marshalled in big-endian order.
+    BigEndian bool
+    // Holds the message type code.
+    Kind u8
+    // Holds the header flags.
+    Flags u8
+    // Counts the body bytes.
+    BodyLength u64
+    // Holds the serial of the message.
+    Serial u32
+    // Counts the bytes of the header field array, without its padding.
+    FieldsLength u64
+
+    // Counts the bytes that follow the 16 byte preamble.
+    fn Rest(self) u64 {
+        const padded = (self.FieldsLength + 7) / 8 * 8
+        padded + self.BodyLength
+    }
+}
+
+// Size of the fixed start of every message.
+fn PreambleSize() u64 {
+    16
+}
+
+// Reads the fixed 16 byte start of a message.
+fn ParsePreamble($data own bytes.Bytes) Option<Preamble> {
+    const endian = data.At(0) else {
+        return .None
+    }
+    if endian != 108 && endian != 66 return .None
+    var decoder = NewDecoder($data, endian == 66)
+    discard decoder.Byte()
+    const kind = decoder.Byte()
+    const flags = decoder.Byte()
+    const version = decoder.Byte()
+    const bodyLength = u64.From(decoder.Uint32())
+    const serial = decoder.Uint32()
+    const fieldsLength = u64.From(decoder.Uint32())
+    if decoder.Failed() || version != 1 || serial == 0 return .None
+    if fieldsLength + bodyLength + 24 > MaxMessage() return .None
+    .Some(Preamble {
+        BigEndian = endian == 66
+        Kind = kind
+        Flags = flags
+        BodyLength = bodyLength
+        Serial = serial
+        FieldsLength = fieldsLength
+    })
+}
+
+fn kindFor(code u8) Option<MessageKind> {
+    if code == 1 return .Some(.MethodCall)
+    if code == 2 return .Some(.MethodReturn)
+    if code == 3 return .Some(.Failure)
+    if code == 4 return .Some(.Signal)
+    .None
+}
+
+fn readField(&decoder Decoder, &message Message) void {
+    decoder.BeginStruct()
+    const code = decoder.Byte()
+    const signature = decoder.Signature()
+    if code == 5 && signature == "u" {
+        message.ReplySerial = decoder.Uint32()
+        return
+    }
+    if code == 8 && signature == "g" {
+        message.Signature = decoder.Signature()
+        return
+    }
+    if (signature != "s" && signature != "o") || code == 0 || code > 7 {
+        decoder.Skip(signature)
+        return
+    }
+    const value = decoder.String()
+    if code == 1 {
+        message.Path = value
+        return
+    }
+    setNameField(&message, code, $value)
+}
+
+fn setNameField(&message Message, code u8, $value String) void {
+    if code == 2 {
+        message.Interface = value
+        return
+    }
+    if code == 3 {
+        message.Member = value
+        return
+    }
+    if code == 4 {
+        message.ErrorName = value
+        return
+    }
+    if code == 6 {
+        message.Destination = value
+        return
+    }
+    message.Sender = value
+}
+
+// Rebuilds a message from its preamble and the bytes that followed it.
+fn Parse(preamble Preamble, $rest own bytes.Bytes) Option<own Message> {
+    const kind = kindFor(preamble.Kind)
+    match kind {
+        None: .None
+        Some(known): parseKnown(preamble, known, $rest)
+    }
+}
+
+fn parseKnown(
+    preamble Preamble,
+    kind MessageKind,
+    $rest own bytes.Bytes
+) Option<own Message> {
+    const total = rest.Len() else {
+        return .None
+    }
+    if total != preamble.Rest() return .None
+    const body = rest.Slice(total - preamble.BodyLength, total) else {
+        return .None
+    }
+    var message = emptyMessage(kind)
+    message.Serial = preamble.Serial
+    message.NoReply = preamble.Flags % 2 == 1
+    message.BigEndian = preamble.BigEndian
+    message.Body = body
+    var decoder = NewDecoder($rest, preamble.BigEndian)
+    while decoder.More(preamble.FieldsLength) {
+        readField(&decoder, &message)
+    }
+    if decoder.Failed() return .None
+    .Some(message)
+}

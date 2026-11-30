@@ -1,0 +1,384 @@
+package dbus
+
+import std.collections
+import std.net
+import std.text
+
+// Tells why a bus operation did not complete.
+enum Error {
+    // The socket could not be opened, or reading or writing it failed.
+    Io
+    // The bus closed the connection.
+    Closed
+    // The bus refused the EXTERNAL authentication.
+    Rejected
+    // The peer sent bytes that are not a valid message or handshake line.
+    Protocol
+    // The message could not be marshalled.
+    Invalid
+}
+
+// An authenticated connection to a message bus.
+//
+// Operations consume the connection and hand it back beside their result,
+// so one owner reads and writes the socket at a time.
+struct Connection {
+    reader own net.TcpReader
+    writer own net.TcpWriter
+    serial u32
+    pending own collections.Queue<own Message>
+    // Holds the unique name the bus assigned, such as `:1.42`.
+    Name String
+    // Holds the identifier the bus sent when it accepted the connection.
+    ServerID String
+}
+
+// Restores the connection beside the outcome of one operation.
+struct Outcome<T> {
+    // Restores the connection, when it is still usable.
+    Connection Option<own Connection>
+    // Holds the result of the operation.
+    Value Result<T, Error>
+}
+
+fn netError(error net.Error) Error {
+    match error {
+        Closed: .Closed
+        _: .Io
+    }
+}
+
+task writeLine($writer own net.TcpWriter, $line String) net.WriteOutcome {
+    const writing = spawn net.WriteAll($writer, $line)
+    const outcome = $writing.wait()
+    outcome
+}
+
+// Runs the SASL EXTERNAL handshake over a fresh socket.
+task authenticate(
+    $connection own net.TcpConnection
+) Result<own Connection, Error> {
+    const split = $connection.Split() else error {
+        return .Err(netError(error))
+    }
+    const net.StreamPair { Reader Writer } = split
+    const greeting = spawn writeLine($Writer, "\0AUTH EXTERNAL\r\n")
+    const greetingOutcome = $greeting.wait()
+    const net.WriteOutcome { Writer as greeted Value as sent } = greetingOutcome
+    sent else error {
+        return .Err(netError(error))
+    }
+    const first = spawn net.ReadLineLimited($Reader, 512)
+    const firstOutcome = $first.wait()
+    const net.ReadLineOutcome {
+        Reader as challenged
+        Value as challenge
+    } = firstOutcome
+    const line = challenge else error {
+        return .Err(netError(error))
+    }
+    const asksData = match line {
+        None: false
+        Some(reply): text.StartsWith(reply, "DATA")
+    }
+    if !asksData return .Err(.Rejected)
+    const answering = spawn writeLine($greeted, "DATA\r\n")
+    const answeringOutcome = $answering.wait()
+    const net.WriteOutcome {
+        Writer as answered
+        Value as answer
+    } = answeringOutcome
+    answer else error {
+        return .Err(netError(error))
+    }
+    const second = spawn net.ReadLineLimited($challenged, 512)
+    const secondOutcome = $second.wait()
+    const net.ReadLineOutcome {
+        Reader as accepted
+        Value as verdict
+    } = secondOutcome
+    const reply = verdict else error {
+        return .Err(netError(error))
+    }
+    const serverID = match reply {
+        None: ""
+        Some(value): acceptedID(value)
+    }
+    if !serverID return .Err(.Rejected)
+    const beginning = spawn writeLine($answered, "BEGIN\r\n")
+    const beginningOutcome = $beginning.wait()
+    const net.WriteOutcome { Writer as ready Value as begun } = beginningOutcome
+    begun else error {
+        return .Err(netError(error))
+    }
+    .Ok(own Connection {
+        reader = accepted
+        writer = ready
+        serial = 0
+        pending = collections.NewQueue<own Message>()
+        Name = ""
+        ServerID = serverID
+    })
+}
+
+// Connects to the bus listening on a Unix socket path and says Hello.
+task Connect($path String) Result<own Connection, Error> {
+    const socket = net.DialLocal(path) else error {
+        return .Err(netError(error))
+    }
+    const authenticating = spawn authenticate($socket)
+    const authenticated = $authenticating.wait()
+    const connection = authenticated else error {
+        return .Err(error)
+    }
+    const hello = NewMethodCall(
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "Hello"
+    )
+    const calling = spawn Call($connection, $hello)
+    const callingOutcome = $calling.wait()
+    const Outcome { Connection as restored Value } = callingOutcome
+    const reply = Value else error {
+        return .Err(error)
+    }
+    const arguments = reply.Arguments()
+    const name = match arguments {
+        None: ""
+        Some(decoder): firstString($decoder)
+    }
+    match restored {
+        None: .Err(.Closed)
+        Some(live): {
+            var named = live
+            named.Name = name
+            .Ok(named)
+        }
+    }
+}
+
+// Returns the identifier from an `OK <id>` handshake line, or nothing.
+fn acceptedID(line String) String {
+    if !text.StartsWith(line, "OK ") return ""
+    var end = text.ByteLen(line)
+    while end > 3 && lineEnd(line, end - 1) {
+        end -= 1
+    }
+    const id = text.Slice(line, 3, end) else {
+        return ""
+    }
+    id
+}
+
+fn lineEnd(line String, index u64) bool {
+    const code = text.ByteAt(line, index) else {
+        return false
+    }
+    code == 13 || code == 10 || code == 32
+}
+
+fn firstString($decoder own Decoder) String {
+    var reader = decoder
+    const value = reader.String()
+    if reader.Failed() return ""
+    value
+}
+
+// Path of the system bus socket.
+fn SystemBusPath() String {
+    "/run/dbus/system_bus_socket"
+}
+
+// Sends one message and reports the serial it was given.
+task Send($connection own Connection, $message own Message) Outcome<u32> {
+    const Connection { reader writer serial pending Name ServerID } = connection
+    const next u32 = 1 if serial == 4294967295 else serial + 1
+    const wire = Marshal(message, next)
+    match wire {
+        None: Outcome<u32> {
+            Connection = .Some(own Connection {
+                reader = reader
+                writer = writer
+                serial = serial
+                pending = pending
+                Name = Name
+                ServerID = ServerID
+            })
+            Value = .Err(.Invalid)
+        }
+        Some(data): {
+            const writing = spawn net.WriteAllBytes($writer, $data)
+            const writingOutcome = $writing.wait()
+            const net.WriteOutcome { Writer Value } = writingOutcome
+            match Value {
+                Err(error): Outcome<u32> {
+                    Connection = .None
+                    Value = .Err(netError(error))
+                }
+                Ok: Outcome<u32> {
+                    Connection = .Some(own Connection {
+                        reader = reader
+                        writer = Writer
+                        serial = next
+                        pending = pending
+                        Name = Name
+                        ServerID = ServerID
+                    })
+                    Value = .Ok(next)
+                }
+            }
+        }
+    }
+}
+
+// Restores the reader beside one message read from the wire.
+struct wireRead {
+    reader own net.TcpReader
+    value Result<own Message, Error>
+}
+
+task readWire($reader own net.TcpReader) wireRead {
+    const heading = spawn net.ReadExactBytes($reader, PreambleSize())
+    const headingOutcome = $heading.wait()
+    const net.ReadBytesOutcome {
+        Reader as afterHead
+        Value as head
+    } = headingOutcome
+    const start = head else error {
+        return wireRead { reader = afterHead value = .Err(netError(error)) }
+    }
+    const parsed = ParsePreamble($start)
+    match parsed {
+        None: wireRead { reader = afterHead value = .Err(.Protocol) }
+        Some(preamble): {
+            const size = preamble.Rest()
+            const following = spawn net.ReadExactBytes($afterHead, size)
+            const followingOutcome = $following.wait()
+            const net.ReadBytesOutcome {
+                Reader as afterRest
+                Value as rest
+            } = followingOutcome
+            const tail = rest else error {
+                return wireRead {
+                    reader = afterRest
+                    value = .Err(netError(error))
+                }
+            }
+            const message = Parse(preamble, $tail)
+            match message {
+                None: wireRead { reader = afterRest value = .Err(.Protocol) }
+                Some(value): wireRead { reader = afterRest value = .Ok(value) }
+            }
+        }
+    }
+}
+
+// Returns the next message for this connection, in arrival order.
+task Receive($connection own Connection) Outcome<own Message> {
+    const Connection { reader writer serial pending Name ServerID } = connection
+    var queue = pending
+    const waiting = queue.Dequeue()
+    match waiting {
+        Some(message): Outcome<own Message> {
+            Connection = .Some(own Connection {
+                reader = reader
+                writer = writer
+                serial = serial
+                pending = queue
+                Name = Name
+                ServerID = ServerID
+            })
+            Value = .Ok(message)
+        }
+        None: {
+            const reading = spawn readWire($reader)
+            const readingOutcome = $reading.wait()
+            const wireRead { reader as restored value } = readingOutcome
+            match value {
+                Err(error): Outcome<own Message> {
+                    Connection = .None
+                    Value = .Err(error)
+                }
+                Ok(message): Outcome<own Message> {
+                    Connection = .Some(own Connection {
+                        reader = restored
+                        writer = writer
+                        serial = serial
+                        pending = queue
+                        Name = Name
+                        ServerID = ServerID
+                    })
+                    Value = .Ok(message)
+                }
+            }
+        }
+    }
+}
+
+// Sends a method call and waits for its reply.
+//
+// Messages that arrive meanwhile are kept for `Receive`. A reply of kind
+// `Failure` is returned as a message; inspect `Kind` and `ErrorName`.
+task Call(
+    $connection own Connection,
+    $message own Message
+) Outcome<own Message> {
+    const sending = spawn Send($connection, $message)
+    const sendingOutcome = $sending.wait()
+    const Outcome { Connection as afterSend Value as sent } = sendingOutcome
+    const serial = sent else error {
+        return Outcome<own Message> {
+            Connection = afterSend
+            Value = .Err(error)
+        }
+    }
+    match afterSend {
+        None: Outcome<own Message> { Connection = .None Value = .Err(.Closed) }
+        Some(live): {
+            const waiting = spawn awaitReply($live, serial)
+            const outcome = $waiting.wait()
+            outcome
+        }
+    }
+}
+
+task awaitReply($connection own Connection, serial u32) Outcome<own Message> {
+    const Connection {
+        reader
+        writer
+        serial as last
+        pending
+        Name
+        ServerID
+    } = connection
+    var queue = pending
+    var source = reader
+    while true {
+        const reading = spawn readWire($source)
+        const readingOutcome = $reading.wait()
+        const wireRead { reader as restored value } = readingOutcome
+        const message = value else error {
+            return Outcome<own Message> {
+                Connection = .None
+                Value = .Err(error)
+            }
+        }
+        if message.ReplySerial == serial {
+            return Outcome<own Message> {
+                Connection = .Some(own Connection {
+                    reader = restored
+                    writer = writer
+                    serial = last
+                    pending = queue
+                    Name = Name
+                    ServerID = ServerID
+                })
+                Value = .Ok(message)
+            }
+        }
+        queue.Enqueue($message)
+        source = restored
+    }
+    Outcome<own Message> { Connection = .None Value = .Err(.Closed) }
+}
