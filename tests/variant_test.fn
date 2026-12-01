@@ -1,0 +1,330 @@
+package dbus
+
+import gvariant
+import std.bytes
+import std.text
+
+fn hexDigit(code u64) u64 {
+    if code >= 97 return code - 87
+    code - 48
+}
+
+fn bytesOf(hex String) own bytes.Bytes {
+    const made = bytes.NewBuilder(65536) else {
+        return bytes.FromText("")
+    }
+    var builder = made
+    var at u64 = 0
+    while at + 1 < text.ByteLen(hex) {
+        const high = text.ByteAt(hex, at) else {
+            return bytes.FromText("")
+        }
+        const low = text.ByteAt(hex, at + 1) else {
+            return bytes.FromText("")
+        }
+        builder.WriteByte(hexDigit(high) * 16 + hexDigit(low)) else {
+            return bytes.FromText("")
+        }
+        at += 2
+    }
+    const done = builder.Finish() else {
+        return bytes.FromText("")
+    }
+    done
+}
+
+fn hexOf(data bytes.Bytes) String {
+    const digits = "0123456789abcdef"
+    const size = data.Len() else {
+        return ""
+    }
+    var out = ""
+    var at u64 = 0
+    while at < size {
+        const code = data.At(at) else {
+            return ""
+        }
+        const high = text.Slice(digits, code / 16, code / 16 + 1) else {
+            return ""
+        }
+        const low = text.Slice(digits, code % 16, code % 16 + 1) else {
+            return ""
+        }
+        out += high + low
+        at += 1
+    }
+    out
+}
+
+// Encodes the arguments written in text form and returns their signature
+// and their bytes in hexadecimal, as GDBus marshals a message body.
+fn marshalled(source String) String {
+    const arguments = gvariant.Parse("", source) else {
+        return "parse failed"
+    }
+    match NewEncoder() {
+        None: "no encoder"
+        Some(encoder): {
+            var writer = encoder
+            const signature = EncodeArguments(&writer, arguments)
+            match writer.Finish() {
+                Some(body): signature + "\t" + hexOf(body)
+                None: "encode failed"
+            }
+        }
+    }
+}
+
+// Decodes a message body and prints it with type annotations.
+fn decoded(signature String, hex String) String {
+    var decoder = NewDecoder(bytesOf(hex), false)
+    const arguments = DecodeArguments(&decoder, signature)
+    if decoder.Failed() || decoder.Remaining() != 0 return "decode failed"
+    gvariant.Print(arguments, true)
+}
+
+test "arguments marshal as GDBus marshals them" {
+    expect(
+        marshalled(
+            "(byte 1, true, int16 -2, uint16 3, -4, uint32 5, int64 -6, uin" +
+            "t64 7, 8.5)"
+        ) ==
+        "ybnqiuxtd\t0100000001000000feff0300fcffffff0500000000000000faff" +
+        "ffffffffffff07000000000000000000000000002140"
+    )
+    expect(
+        marshalled(
+            "('hello', objectpath '/org/x', signature 'a{sv}')"
+        ) ==
+        "sog\t0500000068656c6c6f000000060000002f6f72672f780005617b73767d" +
+        "00"
+    )
+    expect(
+        marshalled(
+            "(byte 1, uint64 2)"
+        ) ==
+        "yt\t01000000000000000200000000000000"
+    )
+    expect(
+        marshalled(
+            "(byte 1, [uint64 2, 3])"
+        ) ==
+        "yat\t010000001000000002000000000000000300000000000000"
+    )
+    expect(
+        marshalled(
+            "(byte 1, @at [])"
+        ) ==
+        "yat\t0100000000000000"
+    )
+    expect(
+        marshalled(
+            "(@a(ys) [],)"
+        ) ==
+        "a(ys)\t0000000000000000"
+    )
+    expect(
+        marshalled(
+            "([(byte 1, 'a'), (2, 'bc')],)"
+        ) ==
+        "a(ys)\t1b000000000000000100000001000000610000000000000002000000" +
+        "02000000626300"
+    )
+    expect(
+        marshalled(
+            "({'a': <1>, 'b': <'x'>, 'c': <[1, 2]>},)"
+        ) ==
+        "a{sv}\t40000000000000000100000061000169000000000100000001000000" +
+        "62000173000000000100000078000000000000000100000063000261690000" +
+        "00080000000100000002000000"
+    )
+    expect(
+        marshalled(
+            "(<<'nested'>>,)"
+        ) ==
+        "v\t0176000173000000060000006e657374656400"
+    )
+    expect(
+        marshalled(
+            "(['x', 'yy', ''],)"
+        ) ==
+        "as\t15000000010000007800000002000000797900000000000000"
+    )
+    expect(
+        marshalled(
+            "('è😀',)"
+        ) ==
+        "s\t06000000c3a8f09f988000"
+    )
+    expect(
+        marshalled(
+            "([[1], [], [2, 3]],)"
+        ) ==
+        "aai\t18000000040000000100000000000000080000000200000003000000"
+    )
+    expect(
+        marshalled(
+            "({uint32 1: [byte 1], 2: []},)"
+        ) ==
+        "a{uay}\t1800000000000000010000000100000001000000000000000200000" +
+        "000000000"
+    )
+    expect(
+        marshalled(
+            "(true, (int16 1, ('z', [true])), uint64 9)"
+        ) ==
+        "b(n(sab))t\t01000000000000000100000000000000010000007a000000040" +
+        "00000010000000900000000000000"
+    )
+    expect(
+        marshalled(
+            "([<byte 1>, <(1, 'a')>],)"
+        ) ==
+        "av\t1600000001790001042869732900000001000000010000006100"
+    )
+    expect(
+        marshalled(
+            "(-1.5e300, 0.0)"
+        ) ==
+        "dd\t355800662deb41fe0000000000000000"
+    )
+    expect(
+        marshalled(
+            "(@a{sv} {},)"
+        ) ==
+        "a{sv}\t0000000000000000"
+    )
+}
+
+test "marshalled arguments read back as GDBus reads them" {
+    expect(
+        decoded(
+            "ybnqiuxtd",
+            "0100000001000000feff0300fcffffff0500000000000000faffffffffffff" +
+            "ff07000000000000000000000000002140"
+        ) ==
+        "(byte 0x01, true, int16 -2, uint16 3, -4, uint32 5, int64 -6, " +
+        "uint64 7, 8.5)"
+    )
+    expect(
+        decoded(
+            "sog",
+            "0500000068656c6c6f000000060000002f6f72672f780005617b73767d00"
+        ) ==
+        "('hello', objectpath '/org/x', signature 'a{sv}')"
+    )
+    expect(
+        decoded(
+            "yt",
+            "01000000000000000200000000000000"
+        ) ==
+        "(byte 0x01, uint64 2)"
+    )
+    expect(
+        decoded(
+            "yat",
+            "010000001000000002000000000000000300000000000000"
+        ) ==
+        "(byte 0x01, [uint64 2, 3])"
+    )
+    expect(
+        decoded(
+            "yat",
+            "0100000000000000"
+        ) ==
+        "(byte 0x01, @at [])"
+    )
+    expect(
+        decoded(
+            "a(ys)",
+            "0000000000000000"
+        ) ==
+        "(@a(ys) [],)"
+    )
+    expect(
+        decoded(
+            "a(ys)",
+            "1b000000000000000100000001000000610000000000000002000000020000" +
+            "00626300"
+        ) ==
+        "([(byte 0x01, 'a'), (0x02, 'bc')],)"
+    )
+    expect(
+        decoded(
+            "a{sv}",
+            "40000000000000000100000061000169000000000100000001000000620001" +
+            "73000000000100000078000000000000000100000063000261690000000800" +
+            "00000100000002000000"
+        ) ==
+        "({'a': <1>, 'b': <'x'>, 'c': <[1, 2]>},)"
+    )
+    expect(
+        decoded(
+            "v",
+            "0176000173000000060000006e657374656400"
+        ) ==
+        "(<<'nested'>>,)"
+    )
+    expect(
+        decoded(
+            "as",
+            "15000000010000007800000002000000797900000000000000"
+        ) ==
+        "(['x', 'yy', ''],)"
+    )
+    expect(
+        decoded(
+            "s",
+            "06000000c3a8f09f988000"
+        ) ==
+        "('è😀',)"
+    )
+    expect(
+        decoded(
+            "aai",
+            "18000000040000000100000000000000080000000200000003000000"
+        ) ==
+        "([[1], [], [2, 3]],)"
+    )
+    expect(
+        decoded(
+            "a{uay}",
+            "18000000000000000100000001000000010000000000000002000000000000" +
+            "00"
+        ) ==
+        "({uint32 1: [byte 0x01], 2: []},)"
+    )
+    expect(
+        decoded(
+            "b(n(sab))t",
+            "01000000000000000100000000000000010000007a00000004000000010000" +
+            "000900000000000000"
+        ) ==
+        "(true, (int16 1, ('z', [true])), uint64 9)"
+    )
+    expect(
+        decoded(
+            "av",
+            "1600000001790001042869732900000001000000010000006100"
+        ) ==
+        "([<byte 0x01>, <(1, 'a')>],)"
+    )
+    expect(
+        decoded(
+            "dd",
+            "355800662deb41fe0000000000000000"
+        ) ==
+        "(-1.5000000000000001e+300, 0.0)"
+    )
+    expect(
+        decoded(
+            "a{sv}",
+            "0000000000000000"
+        ) ==
+        "(@a{sv} {},)"
+    )
+}
+
+test "maybe values have no D-Bus form" {
+    expect(marshalled("(just 1,)") == "encode failed")
+}

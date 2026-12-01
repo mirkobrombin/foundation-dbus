@@ -8,6 +8,8 @@ socket and has no native code.
   past the buffer it was read into.
 - `RequestName` and `ConnectionUser` cover the two bus calls a service needs first.
 - `Encoder`, `Decoder`, and `SignatureCursor` marshal message bodies by signature.
+- `EncodeValue` and `DecodeValue` carry a `gvariant.Variant` of any type D-Bus has;
+  `EncodeArguments` and `DecodeArguments` treat a whole body as one tuple, as GDBus does.
 - `ValidObjectPath`, `ValidInterface`, and `ValidMember` check names by the rules of the
   protocol.
 

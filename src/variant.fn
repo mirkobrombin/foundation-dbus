@@ -1,0 +1,200 @@
+package dbus
+
+import gvariant
+import std.text
+
+fn typeCode(kind String) u64 {
+    const code = text.ByteAt(kind, 0) else {
+        return 0
+    }
+    code
+}
+
+fn fixedWire(code u64) u64 {
+    if code == 121 return 1
+    if code == 110 || code == 113 return 2
+    if code == 105 || code == 117 || code == 104 return 4
+    if code == 120 || code == 116 || code == 100 return 8
+    0
+}
+
+fn encodeMembers(&encoder Encoder, value gvariant.Variant) void {
+    var index u64 = 0
+    while index < value.Len() {
+        EncodeValue(&encoder, value.Child(index))
+        index += 1
+    }
+}
+
+fn encodeArray(&encoder Encoder, value gvariant.Variant) void {
+    const element = gvariant.ElementType(value.Type())
+    const mark = encoder.BeginArray(AlignmentOf(element))
+    var index u64 = 0
+    while index < value.Len() {
+        EncodeValue(&encoder, value.Child(index))
+        index += 1
+    }
+    encoder.EndArray(mark)
+}
+
+fn encodeBoxed(&encoder Encoder, value gvariant.Variant) void {
+    const inner = value.Child(0)
+    encoder.Variant(inner.Type())
+    EncodeValue(&encoder, inner)
+}
+
+// Writes a GVariant value in its D-Bus form. D-Bus has no maybe types, so
+// a value that holds one fails the encoder.
+fn EncodeValue(&encoder Encoder, value gvariant.Variant) void {
+    const code = typeCode(value.Type())
+    const width = fixedWire(code)
+    if width > 0 {
+        encoder.Align(width)
+        encoder.Raw(value.Bytes())
+        return
+    }
+    if code == 98 {
+        encoder.Bool(value.Bool())
+        return
+    }
+    if code == 115 || code == 111 {
+        encoder.String(value.Text())
+        return
+    }
+    if code == 103 {
+        encoder.Signature(value.Text())
+        return
+    }
+    encodeContainer(&encoder, value, code)
+}
+
+fn encodeContainer(&encoder Encoder, value gvariant.Variant, code u64) void {
+    if code == 118 {
+        encodeBoxed(&encoder, value)
+        return
+    }
+    if code == 97 {
+        encodeArray(&encoder, value)
+        return
+    }
+    if code == 40 || code == 123 {
+        encoder.BeginStruct()
+        encodeMembers(&encoder, value)
+        return
+    }
+    encoder.failed = true
+}
+
+// Writes the members of a tuple as the arguments of a message and returns
+// their signature, which is "" for the unit tuple. A value that is not a
+// tuple fails the encoder.
+fn EncodeArguments(&encoder Encoder, arguments gvariant.Variant) String {
+    const kind = arguments.Type()
+    if typeCode(kind) != 40 {
+        encoder.failed = true
+        return ""
+    }
+    encodeMembers(&encoder, arguments)
+    const size = text.ByteLen(kind)
+    const inner = text.Slice(kind, 1, size - 1) else {
+        return ""
+    }
+    inner
+}
+
+fn decodeNumber(&decoder Decoder, code u64) gvariant.Variant {
+    if code == 121 return gvariant.Byte(u64.From(decoder.Byte()))
+    if code == 110 return gvariant.Int16(decoder.Int16())
+    if code == 113 return gvariant.Uint16(decoder.Uint16())
+    if code == 105 return gvariant.Int32(decoder.Int32())
+    decodeWide(&decoder, code)
+}
+
+fn decodeWide(&decoder Decoder, code u64) gvariant.Variant {
+    if code == 117 return gvariant.Uint32(decoder.Uint32())
+    if code == 104 return gvariant.Handle(decoder.Int32())
+    if code == 120 return gvariant.Int64(decoder.Int64())
+    if code == 116 return gvariant.Uint64(decoder.Uint64())
+    gvariant.Double(decoder.Double())
+}
+
+fn decodeArray(&decoder Decoder, kind String) gvariant.Variant {
+    const element = gvariant.ElementType(kind)
+    const end = decoder.BeginArray(AlignmentOf(element))
+    var builder = gvariant.NewArray()
+    while decoder.More(end) {
+        builder.Add(DecodeValue(&decoder, element))
+    }
+    builder.Array(element)
+}
+
+fn decodeMembers(&decoder Decoder, kind String) gvariant.Variant {
+    decoder.BeginStruct()
+    const members = gvariant.MemberTypes(kind)
+    if typeCode(kind) == 123 {
+        const key = DecodeValue(&decoder, members.At(0))
+        const value = DecodeValue(&decoder, members.At(1))
+        return gvariant.Entry(key, value)
+    }
+    var builder = gvariant.NewTuple()
+    var index = 0
+    while index < members.Len() {
+        builder.Add(DecodeValue(&decoder, members.At(index)))
+        index += 1
+    }
+    builder.Tuple()
+}
+
+fn decodeBoxed(&decoder Decoder) gvariant.Variant {
+    const signature = decoder.Signature()
+    if !gvariant.ValidType(signature) || !ValidSignature(signature) {
+        decoder.failed = true
+        return gvariant.Unit()
+    }
+    gvariant.Wrap(DecodeValue(&decoder, signature))
+}
+
+fn decodeText(&decoder Decoder, code u64) gvariant.Variant {
+    if code == 115 return gvariant.String(decoder.String())
+    if code == 111 return gvariant.ObjectPath(decoder.ObjectPath())
+    gvariant.Signature(decoder.Signature())
+}
+
+fn decodeContainer(&decoder Decoder, kind String) gvariant.Variant {
+    const code = typeCode(kind)
+    if code == 118 return decodeBoxed(&decoder)
+    if code == 97 return decodeArray(&decoder, kind)
+    if code == 40 || code == 123 return decodeMembers(&decoder, kind)
+    decoder.failed = true
+    gvariant.Unit()
+}
+
+// Reads one value of a single complete type as a GVariant value. After a
+// failed read the value is meaningless and the decoder reports Failed.
+fn DecodeValue(&decoder Decoder, kind String) gvariant.Variant {
+    const code = typeCode(kind)
+    if fixedWire(code) > 0 return decodeNumber(&decoder, code)
+    if code == 98 return gvariant.Bool(decoder.Bool())
+    if code == 115 || code == 111 || code == 103 {
+        return decodeText(&decoder, code)
+    }
+    decodeContainer(&decoder, kind)
+}
+
+// Reads the arguments of a message with the given signature as one tuple,
+// as GDBus hands them over.
+fn DecodeArguments(&decoder Decoder, signature String) gvariant.Variant {
+    if !gvariant.ValidType("(" + signature + ")") {
+        decoder.failed = true
+        return gvariant.Unit()
+    }
+    var cursor = signatureCursor(signature)
+    var builder = gvariant.NewTuple()
+    while !cursor.Done() && !cursor.failed {
+        builder.Add(DecodeValue(&decoder, cursor.Single()))
+    }
+    if cursor.failed {
+        decoder.failed = true
+    }
+    builder.Tuple()
+}
