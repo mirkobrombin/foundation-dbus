@@ -28,6 +28,7 @@ test "a Unix descriptor goes through the bus with its body handle" {
     expect(target.reader.fdPassing)
     var call = NewMethodCall(target.Name, "/test", "org.example.Test", "ReceiveFile")
     call.NoAutoStart = true
+    call.AllowInteractiveAuthorization = true
     const opened = NewEncoder() else { panic("cannot create D-Bus encoder") }
     var encoder = $opened
     encoder.Int32(0)
@@ -39,6 +40,7 @@ test "a Unix descriptor goes through the bus with its body handle" {
     expect(serial > 0)
     var message = fdProbeReceive($target)
     expect(message.NoAutoStart)
+    expect(message.AllowInteractiveAuthorization)
     expect(message.Signature == "h")
     expect(message.Descriptors == 1)
     const received = message.TakeDescriptor(0) else { panic("D-Bus did not deliver the descriptor") }
