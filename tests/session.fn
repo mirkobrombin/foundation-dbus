@@ -1,0 +1,36 @@
+package dbus
+
+import std.text
+
+fn pathOr(found Option<String>) String {
+    match found {
+        None: "-"
+        Some(path): text.Copy(path)
+    }
+}
+
+test "the session bus path comes from the first unix path entry" {
+    expect(pathOr(SessionBusPathFrom("unix:path=/run/user/1000/bus", "")) == "/run/user/1000/bus")
+    expect(pathOr(SessionBusPathFrom("unix:abstract=/tmp/x,guid=1;unix:guid=2,path=/tmp/a%20b", "")) == "/tmp/a b")
+    expect(pathOr(SessionBusPathFrom("tcp:host=localhost,port=1", "/run/user/7")) == "/run/user/7/bus")
+    expect(pathOr(SessionBusPathFrom("tcp:host=localhost", "")) == "-")
+}
+
+test "an add match call carries its rule" {
+    const call = NewAddMatch("type='signal'")
+    expect(call.Member == "AddMatch" && call.Signature == "s")
+    match call.Arguments() {
+        None: fail("no arguments")
+        Some(decoder): {
+            var reader = decoder
+            expect(reader.String() == "type='signal'")
+        }
+    }
+}
+
+test "a reply composed after the call names its serial and destination" {
+    const done = NewReturnFor(":1.7", 42)
+    expect(done.IsReturn() && done.ReplySerial == 42 && done.Destination == ":1.7")
+    const failed = NewFailureFor(":1.7", 43, "org.example.Error", "no")
+    expect(failed.IsFailure() && failed.ReplySerial == 43 && failed.ErrorName == "org.example.Error" && failed.Signature == "s")
+}

@@ -181,6 +181,34 @@ fn NewReturn(call Message) own Message {
     message
 }
 
+// Creates the empty successful reply to the call numbered `serial` from `destination`, for a reply
+// composed after the call itself was handed on.
+fn NewReturnFor(destination String, serial u32) own Message {
+    var message = emptyMessage(.MethodReturn)
+    message.ReplySerial = serial
+    message.Destination = text.Copy(destination)
+    message
+}
+
+// Creates the error reply to the call numbered `serial` from `destination`, carrying one
+// explanatory String.
+fn NewFailureFor(destination String, serial u32, name String, reason String) own Message {
+    var message = emptyMessage(.Failure)
+    message.ReplySerial = serial
+    message.Destination = text.Copy(destination)
+    message.ErrorName = text.Copy(name)
+    const created = NewEncoder()
+    match created {
+        None: message
+        Some(encoder): {
+            var body = encoder
+            body.String(reason)
+            discard message.SetArguments("s", $body)
+            message
+        }
+    }
+}
+
 // Creates the error reply to a call, carrying one explanatory String.
 fn NewFailure(call Message, name String, reason String) own Message {
     var message = emptyMessage(.Failure)

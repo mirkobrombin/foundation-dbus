@@ -1,0 +1,114 @@
+package dbus
+
+import std.env
+import std.fs
+import std.text
+
+fn addressDigit(code u64) Option<u64> {
+    if code >= 48 && code <= 57 return .Some(code - 48)
+    if code >= 97 && code <= 102 return .Some(code - 87)
+    if code >= 65 && code <= 70 return .Some(code - 55)
+    .None
+}
+
+// Decodes the `%xx` escapes of a D-Bus address value; an escape outside ASCII stays as written.
+fn unescapeAddress(value String) String {
+    var result = ""
+    var start u64 = 0
+    var index u64 = 0
+    const size = text.ByteLen(value)
+    while index + 2 < size {
+        const code = text.ByteAt(value, index) else { break }
+        if code != 37 {
+            index += 1
+            continue
+        }
+        const high = text.ByteAt(value, index + 1) else { break }
+        const low = text.ByteAt(value, index + 2) else { break }
+        const first = addressDigit(high) else {
+            index += 1
+            continue
+        }
+        const second = addressDigit(low) else {
+            index += 1
+            continue
+        }
+        const decoded = first * 16 + second
+        if decoded == 0 || decoded > 127 {
+            index += 1
+            continue
+        }
+        const before = text.Slice(value, start, index) else { break }
+        var builder = text.NewBuilder()
+        discard builder.WriteCodePoint(decoded)
+        const character = builder.Finish() else { "" }
+        result = result + before + character
+        index += 3
+        start = index
+    }
+    const tail = text.Slice(value, start, size) else { return result }
+    result + tail
+}
+
+struct piece {
+    Text String
+    Next u64
+}
+
+// Returns the next `separator`-delimited piece of `value` from `start`, and where the one after it
+// starts.
+fn nextPiece(value String, start u64, separator String) piece {
+    const size = text.ByteLen(value)
+    const rest = text.Slice(value, start, size) else { return piece { Text = "" Next = size + 1 } }
+    match text.Find(rest, separator) {
+        None: piece { Text = rest Next = size + 1 }
+        Some(at): {
+            const found = text.Slice(rest, 0, at) else { "" }
+            piece { Text = found Next = start + at + 1 }
+        }
+    }
+}
+
+// Returns the socket path of the first `unix:path=` entry of a bus address, or the `bus` socket in
+// `runtime` when the address names none.
+fn SessionBusPathFrom(address String, runtime String) Option<String> {
+    const size = text.ByteLen(address)
+    var start u64 = 0
+    while start <= size {
+        const entry = nextPiece(address, start, ";")
+        start = entry.Next
+        if !text.StartsWith(entry.Text, "unix:") continue
+        const entrySize = text.ByteLen(entry.Text)
+        var at u64 = 5
+        while at <= entrySize {
+            const pair = nextPiece(entry.Text, at, ",")
+            at = pair.Next
+            if !text.StartsWith(pair.Text, "path=") continue
+            const raw = text.Slice(pair.Text, 5, text.ByteLen(pair.Text)) else { continue }
+            return .Some(unescapeAddress(raw))
+        }
+    }
+    if text.IsEmpty(runtime) return .None
+    .Some(text.Copy(runtime) + "/bus")
+}
+
+fn environmentValue(name String) String {
+    const found = env.Get(name) else { return "" }
+    match found {
+        None: ""
+        Some(value): text.Copy(value)
+    }
+}
+
+// Path of the session bus socket, from `DBUS_SESSION_BUS_ADDRESS`, or `$XDG_RUNTIME_DIR/bus` when
+// the address is unset and that socket exists.
+fn SessionBusPath() Option<String> {
+    const address = environmentValue("DBUS_SESSION_BUS_ADDRESS")
+    if text.ByteLen(address) > 0 return SessionBusPathFrom(address, "")
+    const runtime = environmentValue("XDG_RUNTIME_DIR")
+    if text.ByteLen(runtime) == 0 return .None
+    const socket = runtime + "/bus"
+    const exists = fs.Exists(socket) else { return .None }
+    if !exists return .None
+    .Some(socket)
+}

@@ -1,0 +1,115 @@
+package dbus
+
+import std.collections
+import std.net
+
+// The receiving half of a connection: the socket reader and the messages that arrived while a call
+// waited for its reply.
+struct Inbound {
+    reader own net.TcpReader
+    pending own collections.Queue<own Message>
+}
+
+// The sending half of a connection: the socket writer and the last serial it gave.
+// Dropping it shuts the sending direction down, which a message bus treats as a disconnect, so
+// keep it while the inbound half is still read.
+struct Outbound {
+    writer own net.TcpWriter
+    serial u32
+}
+
+// Both halves of a connection, so one task can read while another writes.
+struct Halves {
+    Inbound own Inbound
+    Outbound own Outbound
+    // Closes both halves from outside the tasks that use them.
+    Control own Control
+    // Holds the unique name the bus assigned, such as `:1.42`.
+    Name String
+    // Holds the identifier the bus sent when it accepted the connection.
+    ServerID String
+}
+
+// Closes a split connection; a task waiting in `ReceiveOn` or `SendOn` then fails with `Closed`.
+struct Control {
+    controller own net.TcpController
+
+    // Shuts both directions of the socket down; reports false when it was already aborted.
+    fn Abort(&self) bool {
+        self.controller.Abort()
+    }
+}
+
+// Restores the inbound half beside one message read from it.
+struct InboundOutcome {
+    Inbound Option<own Inbound>
+    Value Result<own Message, Error>
+}
+
+// Restores the outbound half beside the serial of one message written to it.
+struct OutboundOutcome {
+    Outbound Option<own Outbound>
+    Value Result<u32, Error>
+}
+
+// Splits a connection into its halves; messages kept for `Receive` stay with the inbound half.
+fn Split($connection own Connection) own Halves {
+    const Connection { reader writer control serial pending Name ServerID } = connection
+    own Halves {
+        Control = own Control { controller = control }
+        Inbound = own Inbound { reader = reader pending = pending }
+        Outbound = own Outbound { writer = writer serial = serial }
+        Name = Name
+        ServerID = ServerID
+    }
+}
+
+// Returns the next message of the inbound half, in arrival order.
+task ReceiveOn($inbound own Inbound) InboundOutcome {
+    const Inbound { reader pending } = inbound
+    var queue = pending
+    const waiting = queue.Dequeue()
+    match waiting {
+        Some(message): InboundOutcome {
+            Inbound = .Some(own Inbound { reader = reader pending = queue })
+            Value = .Ok(message)
+        }
+        None: {
+            const reading = spawn readWire($reader)
+            const readingOutcome = $reading.wait()
+            const wireRead { reader as restored value } = readingOutcome
+            match value {
+                Err(error): InboundOutcome { Inbound = .None Value = .Err(error) }
+                Ok(message): InboundOutcome {
+                    Inbound = .Some(own Inbound { reader = restored pending = queue })
+                    Value = .Ok(message)
+                }
+            }
+        }
+    }
+}
+
+// Sends one message on the outbound half and reports the serial it was given.
+task SendOn($outbound own Outbound, $message own Message) OutboundOutcome {
+    const Outbound { writer serial } = outbound
+    const next u32 = 1 if serial == 4294967295 else serial + 1
+    const wire = Marshal(message, next)
+    match wire {
+        None: OutboundOutcome {
+            Outbound = .Some(own Outbound { writer = writer serial = serial })
+            Value = .Err(.Invalid)
+        }
+        Some(data): {
+            const writing = spawn net.WriteAllBytes($writer, $data)
+            const writingOutcome = $writing.wait()
+            const net.WriteOutcome { Writer Value } = writingOutcome
+            match Value {
+                Err(error): OutboundOutcome { Outbound = .None Value = .Err(netError(error)) }
+                Ok: OutboundOutcome {
+                    Outbound = .Some(own Outbound { writer = Writer serial = next })
+                    Value = .Ok(next)
+                }
+            }
+        }
+    }
+}

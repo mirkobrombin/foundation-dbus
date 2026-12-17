@@ -6,7 +6,13 @@ socket and has no native code.
 - `Connect` opens a bus socket, authenticates with `EXTERNAL`, and says `Hello`.
 - `Send`, `Receive`, and `Call` exchange messages on a connection; `Message.Copy` keeps one
   past the buffer it was read into.
-- `RequestName` and `ConnectionUser` cover the two bus calls a service needs first.
+- `Split` turns a connection into an `Inbound` half for `ReceiveOn`, an `Outbound` half for
+  `SendOn`, and a `Control` whose `Abort` makes a task waiting on either half return. Dropping
+  the outbound half closes the sending direction, which the bus treats as a disconnect.
+- `SessionBusPath` reads the Unix socket of the session bus from `DBUS_SESSION_BUS_ADDRESS`.
+- `RequestName`, `ConnectionUser`, and `NewAddMatch` cover the bus calls a service needs first.
+- `NewReturnFor` and `NewFailureFor` answer a call by its serial and sender after the call itself
+  was handed to another task.
 - `Encoder`, `Decoder`, and `SignatureCursor` marshal message bodies by signature.
 - `EncodeValue` and `DecodeValue` carry a `gvariant.Variant` of any type D-Bus has;
   `EncodeArguments` and `DecodeArguments` treat a whole body as one tuple, as GDBus does.
@@ -16,7 +22,7 @@ socket and has no native code.
 ## Use
 
 ```
-dependency dbus 0.1.0 registry foundation
+dependency dbus ^0.1.6 registry foundation
 ```
 
 ```foundation

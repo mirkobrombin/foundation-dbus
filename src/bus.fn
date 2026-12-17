@@ -9,6 +9,22 @@ fn busCall(member String) own Message {
     )
 }
 
+// Builds the call that subscribes the connection to the messages a match rule selects, such as
+// `type='signal',interface='org.freedesktop.portal.Settings'`. The bus answers with an empty return.
+fn NewAddMatch(rule String) own Message {
+    var call = busCall("AddMatch")
+    const created = NewEncoder()
+    match created {
+        None: {}
+        Some(encoder): {
+            var body = encoder
+            body.String(rule)
+            discard call.SetArguments("s", $body)
+        }
+    }
+    call
+}
+
 // Tells how the bus answered a request to own a well-known name.
 enum NameReply {
     // This connection now owns the name.

@@ -157,3 +157,16 @@ test "a copied message keeps its header and body" {
         }
     }
 }
+
+test "a call without arguments parses with an empty body" {
+    const ping = NewMethodCall("a.b", "/a", "org.freedesktop.DBus.Peer", "Ping")
+    const parsed = roundTrip(ping, 7)
+    match parsed {
+        None: fail("the message did not parse")
+        Some(message): {
+            expect(message.Member == "Ping")
+            expect(message.Signature == "")
+            expect(message.Serial == 7)
+        }
+    }
+}
