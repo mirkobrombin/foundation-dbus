@@ -4,11 +4,12 @@ import std.env
 import std.fs
 import std.text
 
-fn addressDigit(code u64) Option<u64> {
-    if code >= 48 && code <= 57 return .Some(code - 48)
-    if code >= 97 && code <= 102 return .Some(code - 87)
-    if code >= 65 && code <= 70 return .Some(code - 55)
-    .None
+// Returns the value of one hexadecimal digit, or 16 when `code` is not one.
+fn addressDigit(code u64) u64 {
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 97 && code <= 102 return code - 87
+    if code >= 65 && code <= 70 return code - 55
+    16
 }
 
 // Decodes the `%xx` escapes of a D-Bus address value; an escape outside ASCII stays as written.
@@ -25,11 +26,9 @@ fn unescapeAddress(value String) String {
         }
         const high = text.ByteAt(value, index + 1) else { break }
         const low = text.ByteAt(value, index + 2) else { break }
-        const first = addressDigit(high) else {
-            index += 1
-            continue
-        }
-        const second = addressDigit(low) else {
+        const first = addressDigit(high)
+        const second = addressDigit(low)
+        if first > 15 || second > 15 {
             index += 1
             continue
         }
@@ -41,7 +40,10 @@ fn unescapeAddress(value String) String {
         const before = text.Slice(value, start, index) else { break }
         var builder = text.NewBuilder()
         discard builder.WriteCodePoint(decoded)
-        const character = builder.Finish() else { "" }
+        const character = builder.Finish() else error {
+            discard error
+            break
+        }
         result = result + before + character
         index += 3
         start = index
@@ -63,7 +65,9 @@ fn nextPiece(value String, start u64, separator String) piece {
     match text.Find(rest, separator) {
         None: piece { Text = rest Next = size + 1 }
         Some(at): {
-            const found = text.Slice(rest, 0, at) else { "" }
+            const found = text.Slice(rest, 0, at) else {
+                return piece { Text = "" Next = start + at + 1 }
+            }
             piece { Text = found Next = start + at + 1 }
         }
     }
