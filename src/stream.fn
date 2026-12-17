@@ -1,12 +1,11 @@
 package dbus
 
 import std.collections
-import std.net
 
 // The receiving half of a connection: the socket reader and the messages that arrived while a call
 // waited for its reply.
 struct Inbound {
-    reader own net.TcpReader
+    reader unixStream
     pending own collections.Queue<own Message>
 }
 
@@ -14,7 +13,7 @@ struct Inbound {
 // Dropping it shuts the sending direction down, which a message bus treats as a disconnect, so
 // keep it while the inbound half is still read.
 struct Outbound {
-    writer own net.TcpWriter
+    writer unixStream
     serial u32
 }
 
@@ -32,11 +31,11 @@ struct Halves {
 
 // Closes a split connection; a task waiting in `ReceiveOn` or `SendOn` then fails with `Closed`.
 struct Control {
-    controller own net.TcpController
+    controller unixStream
 
     // Shuts both directions of the socket down; reports false when it was already aborted.
     fn Abort(&self) bool {
-        self.controller.Abort()
+        nativeAbort(self.controller.descriptor) != 0
     }
 }
 
@@ -100,13 +99,11 @@ task SendOn($outbound own Outbound, $message own Message) OutboundOutcome {
             Value = .Err(.Invalid)
         }
         Some(data): {
-            const writing = spawn net.WriteAllBytes($writer, $data)
-            const writingOutcome = $writing.wait()
-            const net.WriteOutcome { Writer Value } = writingOutcome
-            match Value {
-                Err(error): OutboundOutcome { Outbound = .None Value = .Err(netError(error)) }
+            const files = messageFdHandle(message)
+            match unixWrite(writer, data, files) {
+                Err(error): OutboundOutcome { Outbound = .None Value = .Err(error) }
                 Ok: OutboundOutcome {
-                    Outbound = .Some(own Outbound { writer = Writer serial = next })
+                    Outbound = .Some(own Outbound { writer = writer serial = next })
                     Value = .Ok(next)
                 }
             }

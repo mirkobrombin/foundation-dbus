@@ -1,0 +1,61 @@
+package dbus
+
+fn fdProbeConnection(path String) own Connection {
+    const opening = spawn Connect(path + "")
+    const connected = $opening.wait()
+    const connection = connected else { panic("cannot connect to test D-Bus session") }
+    connection
+}
+
+fn fdProbeReceive($connection own Connection) own Message {
+    var current = connection
+    while true {
+        const reading = spawn Receive($current)
+        const Outcome { Connection as restored Value } = $reading.wait()
+        const message = Value else { panic("cannot receive D-Bus test message") }
+        if message.IsCall() && message.Member == "ReceiveFile" return message
+        const next = restored else { panic("D-Bus connection closed before test message") }
+        current = $next
+    }
+    panic("D-Bus test receive loop exited")
+}
+
+test "a Unix descriptor goes through the bus with its body handle" {
+    const path = SessionBusPath() else { return }
+    const source = fdProbeConnection(path)
+    const target = fdProbeConnection(path)
+    expect(source.writer.fdPassing)
+    expect(target.reader.fdPassing)
+    var call = NewMethodCall(target.Name, "/test", "org.example.Test", "ReceiveFile")
+    call.NoAutoStart = true
+    const opened = NewEncoder() else { panic("cannot create D-Bus encoder") }
+    var encoder = $opened
+    encoder.Int32(0)
+    expect(call.SetArguments("h", $encoder))
+    expect(call.AddDescriptor(1))
+    const sending = spawn Send($source, $call)
+    const Outcome { Connection as kept Value } = $sending.wait()
+    const serial = Value else { panic("cannot send D-Bus test message") }
+    expect(serial > 0)
+    var message = fdProbeReceive($target)
+    expect(message.NoAutoStart)
+    expect(message.Signature == "h")
+    expect(message.Descriptors == 1)
+    const received = message.TakeDescriptor(0) else { panic("D-Bus did not deliver the descriptor") }
+    const copy = nativeDup(received)
+    expect(copy >= 0)
+    nativeClose(copy, -1)
+    nativeClose(received, -1)
+    expect(!isPresent(message.TakeDescriptor(0)))
+    discard kept
+}
+
+fn isPresent<T>(value Option<T>) bool {
+    match value {
+        Some(found): {
+            discard found
+            true
+        }
+        None: false
+    }
+}

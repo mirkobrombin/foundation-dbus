@@ -1,7 +1,7 @@
 package dbus
 
 import std.collections
-import std.net
+import std.bytes
 import std.text
 
 // Tells why a bus operation did not complete.
@@ -23,9 +23,9 @@ enum Error {
 // Operations consume the connection and hand it back beside their result,
 // so one owner reads and writes the socket at a time.
 struct Connection {
-    reader own net.TcpReader
-    writer own net.TcpWriter
-    control own net.TcpController
+    reader unixStream
+    writer unixStream
+    control unixStream
     serial u32
     pending own collections.Queue<own Message>
     // Holds the unique name the bus assigned, such as `:1.42`.
@@ -42,96 +42,96 @@ struct Outcome<T> {
     Value Result<T, Error>
 }
 
-fn netError(error net.Error) Error {
-    match error {
-        Closed: .Closed
-        _: .Io
+fn unixLine(socket unixStream) Result<String, Error> {
+    var line = text.NewBuilder()
+    var count = 0
+    var cr = false
+    while count < 512 {
+        var byte u8 = 0
+        var status = 0
+        // SAFETY: the native read receives exactly one writable byte.
+        unsafe { status = nativeRead(socket.descriptor, addressOf(byte), 1, 0) }
+        if status == 0 return .Err(.Closed)
+        if status != 1 return .Err(.Protocol)
+        if cr && byte == 10 {
+            const value = line.Finish() else { return .Err(.Protocol) }
+            return .Ok(value)
+        }
+        if cr || byte > 127 return .Err(.Protocol)
+        if byte == 13 {
+            cr = true
+        } else {
+            discard line.WriteCodePoint(u64.From(byte))
+        }
+        count += 1
     }
+    .Err(.Protocol)
 }
 
-task writeLine($writer own net.TcpWriter, $line String) net.WriteOutcome {
-    const writing = spawn net.WriteAll($writer, $line)
-    const outcome = $writing.wait()
-    outcome
+fn dialUnix(path String, abstract bool) Result<unixStream, Error> {
+    if text.Contains(path, "\0") return .Err(.Invalid)
+    const address = bytes.FromText(path + "\0")
+    const size = address.Len() else { return .Err(.Invalid) }
+    const buffer = wireBufferOf(size) else { return .Err(.Io) }
+    var descriptor = -1
+    // SAFETY: the buffer holds the path and its NUL terminator.
+    unsafe {
+        address.CopyToRaw(pointerCast<*u8>(buffer.pointer), size) else { return .Err(.Io) }
+        descriptor = nativeConnect(pointerCast<*const u8>(buffer.pointer), if abstract { 1 } else { 0 })
+    }
+    if descriptor < 0 return .Err(.Io)
+    .Ok(unixStream { descriptor = descriptor direction = -1 fdPassing = false })
 }
 
-// Runs the SASL EXTERNAL handshake over a fresh socket.
-task authenticate(
-    $connection own net.TcpConnection
-) Result<own Connection, Error> {
-    const split = $connection.SplitControlled() else error {
-        return .Err(netError(error))
+fn authenticate(socket unixStream) Result<String, Error> {
+    unixWrite(socket, bytes.FromText("\0AUTH EXTERNAL\r\n"), 0) else error { return .Err(error) }
+    const first = unixLine(socket) else error { return .Err(error) }
+    const challenged = text.StartsWith(first, "DATA")
+    var verdict = first
+    if challenged {
+        unixWrite(socket, bytes.FromText("DATA\r\n"), 0) else error { return .Err(error) }
+        const accepted = unixLine(socket) else error { return .Err(error) }
+        verdict = accepted
     }
-    const net.ControlledStream { Reader Writer Controller } = split
-    const greeting = spawn writeLine($Writer, "\0AUTH EXTERNAL\r\n")
-    const greetingOutcome = $greeting.wait()
-    const net.WriteOutcome { Writer as greeted Value as sent } = greetingOutcome
-    sent else error {
-        return .Err(netError(error))
-    }
-    const first = spawn net.ReadLineLimited($Reader, 512)
-    const firstOutcome = $first.wait()
-    const net.ReadLineOutcome {
-        Reader as challenged
-        Value as challenge
-    } = firstOutcome
-    const line = challenge else error {
-        return .Err(netError(error))
-    }
-    const asksData = match line {
-        None: false
-        Some(reply): text.StartsWith(reply, "DATA")
-    }
-    if !asksData return .Err(.Rejected)
-    const answering = spawn writeLine($greeted, "DATA\r\n")
-    const answeringOutcome = $answering.wait()
-    const net.WriteOutcome {
-        Writer as answered
-        Value as answer
-    } = answeringOutcome
-    answer else error {
-        return .Err(netError(error))
-    }
-    const second = spawn net.ReadLineLimited($challenged, 512)
-    const secondOutcome = $second.wait()
-    const net.ReadLineOutcome {
-        Reader as accepted
-        Value as verdict
-    } = secondOutcome
-    const reply = verdict else error {
-        return .Err(netError(error))
-    }
-    const serverID = match reply {
-        None: ""
-        Some(value): acceptedID(value)
-    }
-    if !serverID return .Err(.Rejected)
-    const beginning = spawn writeLine($answered, "BEGIN\r\n")
-    const beginningOutcome = $beginning.wait()
-    const net.WriteOutcome { Writer as ready Value as begun } = beginningOutcome
-    begun else error {
-        return .Err(netError(error))
-    }
-    .Ok(own Connection {
-        reader = accepted
-        writer = ready
-        control = Controller
+    const server = acceptedID(verdict)
+    if server == "" return .Err(.Rejected)
+    .Ok(server)
+}
+
+fn negotiateFdPassing(socket unixStream) Result<bool, Error> {
+    unixWrite(socket, bytes.FromText("NEGOTIATE_UNIX_FD\r\n"), 0) else error { return .Err(error) }
+    const answer = unixLine(socket) else error { return .Err(error) }
+    if answer == "AGREE_UNIX_FD" return .Ok(true)
+    if text.StartsWith(answer, "ERROR") return .Ok(false)
+    .Err(.Protocol)
+}
+
+/// Connects to the bus listening on a Unix socket path and says Hello.
+task Connect($path String) Result<own Connection, Error> {
+    const connecting = spawn connectUnixBus($path, false)
+    const result = $connecting.wait()
+    result
+}
+
+task connectUnixBus($path String, abstract bool) Result<own Connection, Error> {
+    const control = dialUnix(path, abstract) else error { return .Err(error) }
+    const server = authenticate(control) else error { return .Err(error) }
+    const passed = negotiateFdPassing(control) else error { return .Err(error) }
+    unixWrite(control, bytes.FromText("BEGIN\r\n"), 0) else error { return .Err(error) }
+    const input = nativeDup(control.descriptor)
+    if input < 0 return .Err(.Io)
+    const reader = unixStream { descriptor = input direction = 0 fdPassing = passed }
+    const output = nativeDup(control.descriptor)
+    if output < 0 return .Err(.Io)
+    const writer = unixStream { descriptor = output direction = 1 fdPassing = passed }
+    const connection = own Connection {
+        reader = $reader
+        writer = $writer
+        control = $control
         serial = 0
         pending = collections.NewQueue<own Message>()
         Name = ""
-        ServerID = serverID
-    })
-}
-
-// Connects to the bus listening on a Unix socket path and says Hello.
-task Connect($path String) Result<own Connection, Error> {
-    const socket = net.DialLocal(path) else error {
-        return .Err(netError(error))
-    }
-    const authenticating = spawn authenticate($socket)
-    const authenticated = $authenticating.wait()
-    const connection = authenticated else error {
-        return .Err(error)
+        ServerID = $server
     }
     const hello = NewMethodCall(
         "org.freedesktop.DBus",
@@ -211,18 +211,17 @@ task Send($connection own Connection, $message own Message) Outcome<u32> {
             Value = .Err(.Invalid)
         }
         Some(data): {
-            const writing = spawn net.WriteAllBytes($writer, $data)
-            const writingOutcome = $writing.wait()
-            const net.WriteOutcome { Writer Value } = writingOutcome
-            match Value {
+            const files = messageFdHandle(message)
+            const shipped = unixWrite(writer, data, files)
+            match shipped {
                 Err(error): Outcome<u32> {
                     Connection = .None
-                    Value = .Err(netError(error))
+                    Value = .Err(error)
                 }
                 Ok: Outcome<u32> {
                     Connection = .Some(own Connection {
                         reader = reader
-                        writer = Writer
+                        writer = writer
                         control = control
                         serial = next
                         pending = pending
@@ -238,44 +237,33 @@ task Send($connection own Connection, $message own Message) Outcome<u32> {
 
 // Restores the reader beside one message read from the wire.
 struct wireRead {
-    reader own net.TcpReader
+    reader unixStream
     value Result<own Message, Error>
 }
 
-task readWire($reader own net.TcpReader) wireRead {
-    const heading = spawn net.ReadExactBytes($reader, PreambleSize())
-    const headingOutcome = $heading.wait()
-    const net.ReadBytesOutcome {
-        Reader as afterHead
-        Value as head
-    } = headingOutcome
-    const start = head else error {
-        return wireRead { reader = afterHead value = .Err(netError(error)) }
+task readWire($reader unixStream) wireRead {
+    const handle = nativeNewFds()
+    if handle == 0 return wireRead { reader = reader value = .Err(.Io) }
+    const files = descriptorList { handle = handle }
+    const head = unixRead(reader, PreambleSize(), handle) else error {
+        return wireRead { reader = reader value = .Err(error) }
     }
-    const parsed = ParsePreamble($start)
-    match parsed {
-        None: wireRead { reader = afterHead value = .Err(.Protocol) }
-        Some(preamble): {
-            const size = preamble.Rest()
-            const following = spawn net.ReadExactBytes($afterHead, size)
-            const followingOutcome = $following.wait()
-            const net.ReadBytesOutcome {
-                Reader as afterRest
-                Value as rest
-            } = followingOutcome
-            const tail = rest else error {
-                return wireRead {
-                    reader = afterRest
-                    value = .Err(netError(error))
-                }
-            }
-            const message = Parse(preamble, $tail)
-            match message {
-                None: wireRead { reader = afterRest value = .Err(.Protocol) }
-                Some(value): wireRead { reader = afterRest value = .Ok(value) }
-            }
-        }
+    const preamble = ParsePreamble($head) else {
+        return wireRead { reader = reader value = .Err(.Protocol) }
     }
+    const tail = unixRead(reader, preamble.Rest(), handle) else error {
+        return wireRead { reader = reader value = .Err(error) }
+    }
+    const parsed = Parse(preamble, $tail) else {
+        return wireRead { reader = reader value = .Err(.Protocol) }
+    }
+    var message = parsed
+    const received = nativeFdsCount(handle)
+    if received != message.Descriptors || (received != 0 && !reader.fdPassing) {
+        return wireRead { reader = reader value = .Err(.Protocol) }
+    }
+    if received != 0 { message.files = $files }
+    wireRead { reader = reader value = .Ok($message) }
 }
 
 // Returns the next message for this connection, in arrival order.

@@ -1,9 +1,11 @@
 # dbus
 
-A D-Bus client for Foundation, written in Foundation. It speaks the wire protocol over a Unix
-socket and has no native code.
+A D-Bus client for Foundation. It uses a Unix socket and passes file descriptors through SCM_RIGHTS.
 
-- `Connect` opens a bus socket, authenticates with `EXTERNAL`, and says `Hello`.
+- `Connect` opens a bus socket, authenticates with `EXTERNAL`, negotiates descriptor passing, and says `Hello`.
+- `ConnectAddress` tries an address list with filesystem or abstract Unix sockets.
+- `Message.AddDescriptor` attaches a copy of an open descriptor. Its zero-based index goes in an `h` argument.
+  `Message.TakeDescriptor` transfers ownership of a received descriptor to the caller.
 - `Send`, `Receive`, and `Call` exchange messages on a connection; `Message.Copy` keeps one
   past the buffer it was read into.
 - `Split` turns a connection into an `Inbound` half for `ReceiveOn`, an `Outbound` half for
@@ -22,7 +24,7 @@ socket and has no native code.
 ## Use
 
 ```
-dependency dbus ^0.1.6 registry foundation
+dependency dbus ^0.1.7 registry foundation
 ```
 
 ```foundation
@@ -53,8 +55,8 @@ error, so one owner holds the socket at a time.
 
 ## Limits
 
-Messages are little-endian on the way out and either order on the way in. File descriptor passing
-and the `DBUS_COOKIE_SHA1` mechanism are not implemented. A message is at most `MaxMessage()` bytes.
+Messages are little-endian on the way out and either order on the way in. Authentication uses
+`EXTERNAL`. A message is at most `MaxMessage()` bytes.
 
 ## Develop
 

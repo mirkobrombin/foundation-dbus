@@ -45,6 +45,8 @@ struct Message {
     Descriptors u32
     // Tells the receiver that no reply is wanted.
     NoReply bool
+    NoAutoStart bool
+    files descriptorList
     // Tells that `Body` is marshalled in big-endian order.
     BigEndian bool
     // Holds the marshalled arguments.
@@ -97,6 +99,11 @@ struct Message {
         const body = self.Body.Copy() else {
             return .None
         }
+        var copyHandle usize = 0
+        if self.files.handle != 0 {
+            copyHandle = nativeCopyFds(self.files.handle)
+            if copyHandle == 0 return .None
+        }
         .Some(own Message {
             Kind = self.Kind
             Serial = self.Serial
@@ -110,9 +117,29 @@ struct Message {
             Signature = text.Copy(self.Signature)
             Descriptors = self.Descriptors
             NoReply = self.NoReply
+            NoAutoStart = self.NoAutoStart
+            files = descriptorList { handle = copyHandle }
             BigEndian = self.BigEndian
             Body = body
         })
+    }
+
+    /// Attaches a close-on-exec copy of a descriptor. The caller retains its descriptor.
+    fn AddDescriptor(&self, descriptor i32) bool {
+        if self.files.handle == 0 {
+            self.files.handle = nativeNewFds()
+            if self.files.handle == 0 return false
+        }
+        const added = nativeAddFd(self.files.handle, descriptor) != 0
+        self.Descriptors = nativeFdsCount(self.files.handle)
+        added
+    }
+
+    /// Transfers the descriptor at an incoming handle index to the caller.
+    fn TakeDescriptor(&self, index u32) Option<i32> {
+        const descriptor = nativeTakeFd(self.files.handle, index)
+        if descriptor < 0 return .None
+        .Some(descriptor)
     }
 
     // Replaces the arguments with what encoder holds.
@@ -144,6 +171,8 @@ fn emptyMessage(kind MessageKind) own Message {
         Signature = ""
         Descriptors = 0
         NoReply = false
+        NoAutoStart = false
+        files = descriptorList { handle = 0 }
         BigEndian = false
         Body = bytes.FromText("")
     }
@@ -263,7 +292,9 @@ fn Marshal(message Message, serial u32) Option<own bytes.Bytes> {
             var header = encoder
             header.Byte(108)
             header.Byte(kindCode(message.Kind))
-            header.Byte(1 if message.NoReply else 0)
+            var flags u8 = if message.NoReply { 1 } else { 0 }
+            if message.NoAutoStart { flags = flags | 2 }
+            header.Byte(flags)
             header.Byte(1)
             header.Uint32(bodySize)
             header.Uint32(serial)
@@ -426,7 +457,8 @@ fn parseKnown(
     }
     var message = emptyMessage(kind)
     message.Serial = preamble.Serial
-    message.NoReply = preamble.Flags % 2 == 1
+    message.NoReply = (preamble.Flags & 1) != 0
+    message.NoAutoStart = (preamble.Flags & 2) != 0
     message.BigEndian = preamble.BigEndian
     message.Body = body
     var decoder = NewDecoder($rest, preamble.BigEndian)
@@ -435,4 +467,10 @@ fn parseKnown(
     }
     if decoder.Failed() return .None
     .Some(message)
+}
+
+
+fn messageFdHandle(message Message) usize {
+    if message.Descriptors == 0 return 0
+    message.files.handle
 }

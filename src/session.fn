@@ -116,3 +116,32 @@ fn SessionBusPath() Option<String> {
     if !exists return .None
     .Some(socket)
 }
+
+/// Tries the filesystem and abstract Unix addresses in the order offered by the bus.
+task ConnectAddress($address String) Result<own Connection, Error> {
+    const size = text.ByteLen(address)
+    var start u64 = 0
+    var failure Error = .Invalid
+    while start <= size {
+        const entry = nextPiece(address, start, ";")
+        start = entry.Next
+        if !text.StartsWith(entry.Text, "unix:") continue
+        const entrySize = text.ByteLen(entry.Text)
+        var at u64 = 5
+        while at <= entrySize {
+            const pair = nextPiece(entry.Text, at, ",")
+            at = pair.Next
+            const abstract = text.StartsWith(pair.Text, "abstract=")
+            if !abstract && !text.StartsWith(pair.Text, "path=") continue
+            const raw = text.Slice(pair.Text, if abstract { 9 } else { 5 }, text.ByteLen(pair.Text)) else { continue }
+            const path = unescapeAddress(raw)
+            const pending = spawn connectUnixBus($path, abstract)
+            const connected = $pending.wait()
+            match connected {
+                Ok(connection): { return .Ok($connection) }
+                Err(problem): { failure = problem }
+            }
+        }
+    }
+    .Err(failure)
+}
