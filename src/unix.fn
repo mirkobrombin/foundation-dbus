@@ -5,12 +5,15 @@ import std.concurrent
 
 extern c fn allocate(count usize, size usize) *void as calloc
 extern c fn release(memory *void) void as free
-extern c fn nativeConnect(path *const u8, abstract u32) i32 as dbus_unix_connect
+@blocking
+extern c fn nativeConnect(path usize, abstract u32) i32 as dbus_unix_connect
 extern c fn nativeClose(fd i32, direction i32) void as dbus_unix_close
 extern c fn nativeAbort(fd i32) i32 as dbus_unix_abort
 extern c fn nativeDup(fd i32) i32 as dbus_fd_dup
-extern c fn nativeRead(fd i32, buffer *u8, length usize, files usize) i32 as dbus_unix_read
-extern c fn nativeWrite(fd i32, buffer *const u8, length usize, files usize) i32 as dbus_unix_write
+@blocking
+extern c fn nativeRead(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_read
+@blocking
+extern c fn nativeWrite(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_write
 extern c fn nativeNewFds() usize as dbus_fds_new
 extern c fn nativeFreeFds(files usize) void as dbus_fds_free
 extern c fn nativeFdsCount(files usize) u32 as dbus_fds_count
@@ -56,29 +59,46 @@ fn wireBufferOf(length u64) Option<wireBuffer> {
     }
 }
 
-fn unixWrite(writer unixStream, payload bytes.Bytes, files usize) Result<void, Error> {
+task unixWrite(descriptor i32, fdPassing bool, $payload own bytes.Bytes, files usize) Result<void, Error> {
     const size = payload.Len() else { return .Err(.Invalid) }
     const length = usize.From(size)
     const buffer = wireBufferOf(size) else { return .Err(.Io) }
-    if files != 0 && !writer.fdPassing return .Err(.Invalid)
-    // SAFETY: the buffer has exactly size bytes and is live until send returns.
+    if files != 0 && !fdPassing return .Err(.Invalid)
+    var address usize = 0
+    // SAFETY: the live buffer holds exactly the serialized byte span.
     unsafe {
         payload.CopyToRaw(pointerCast<*u8>(buffer.pointer), size) else { return .Err(.Io) }
-        const sent = nativeWrite(writer.descriptor, pointerCast<*const u8>(buffer.pointer), length, files)
-        if sent == 0 return .Err(.Io)
+        address = pointerAddress(buffer.pointer)
     }
+    var offset usize = 0
+    var descriptors = files
+    while offset < length {
+        const sent = nativeWrite(descriptor, address + offset, length - offset, descriptors)
+        if sent < 0 return .Err(.Io)
+        if sent == 0 continue
+        const count = usize.From(sent) else { return .Err(.Io) }
+        offset += count
+        descriptors = 0
+    }
+    discard buffer
     .Ok
 }
 
-fn unixRead(reader unixStream, size u64, files usize) Result<own bytes.Bytes, Error> {
+task unixRead(descriptor i32, size u64, files usize) Result<own bytes.Bytes, Error> {
     const length = usize.From(size)
     const buffer = wireBufferOf(size) else { return .Err(.Io) }
-    // SAFETY: read and copy use the same live size-byte buffer.
-    unsafe {
-        const read = nativeRead(reader.descriptor, pointerCast<*u8>(buffer.pointer), length, files)
+    const address = pointerAddress(buffer.pointer)
+    var offset usize = 0
+    while offset < length {
+        const read = nativeRead(descriptor, address + offset, length - offset, files)
         if read == -2 return .Err(.Protocol)
+        if read == -3 return .Err(.Closed)
         if read < 0 return .Err(.Io)
-        if read == 0 return .Err(.Closed)
+        const count = usize.From(read) else { return .Err(.Io) }
+        offset += count
+    }
+    // SAFETY: nativeRead filled the complete size-byte span before the copy.
+    unsafe {
         const data = bytes.CopyFromRaw(pointerCast<*const u8>(buffer.pointer), size) else { return .Err(.Io) }
         return .Ok($data)
     }

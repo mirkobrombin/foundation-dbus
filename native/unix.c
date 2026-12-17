@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -85,8 +86,9 @@ struct fd_list *dbus_fds_copy(const struct fd_list *list)
     return copy;
 }
 
-int dbus_unix_connect(const char *path, uint32_t abstract)
+int dbus_unix_connect(uintptr_t source, uint32_t abstract)
 {
+    const char *path = (const char *)source;
     struct sockaddr_un address = { .sun_family = AF_UNIX };
     size_t length = strlen(path);
     if (length == 0 || length >= sizeof address.sun_path)
@@ -128,66 +130,76 @@ int dbus_unix_abort(int fd)
     return shutdown(fd, SHUT_RDWR) == 0;
 }
 
-int dbus_unix_read(int fd, uint8_t *buffer, size_t length, struct fd_list *files)
+static int wait_fd(int fd, short events)
 {
-    while (length > 0) {
-        union {
-            struct cmsghdr alignment;
-            uint8_t bytes[CMSG_SPACE(DBUS_MAX_FDS * sizeof(int))];
-        } control;
-        struct iovec data = { .iov_base = buffer, .iov_len = length };
-        struct msghdr message = {
-            .msg_iov = &data,
-            .msg_iovlen = 1,
-            .msg_control = control.bytes,
-            .msg_controllen = sizeof control.bytes,
-        };
-        ssize_t read = recvmsg(fd, &message, MSG_CMSG_CLOEXEC);
-        if (read < 0 && errno == EINTR)
-            continue;
-        if (read < 0)
-            return -1;
-        if (read == 0)
-            return 0;
-
-        int invalid = (message.msg_flags & MSG_CTRUNC) != 0;
-        for (struct cmsghdr *header = CMSG_FIRSTHDR(&message);
-             header;
-             header = CMSG_NXTHDR(&message, header)) {
-            if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS)
-                continue;
-
-            size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
-            for (size_t i = 0; i < count; i++) {
-                int received;
-                memcpy(&received, CMSG_DATA(header) + i * sizeof(int), sizeof received);
-                if (files && files->count < DBUS_MAX_FDS) {
-                    files->descriptors[files->count++] = received;
-                } else {
-                    close(received);
-                    invalid = 1;
-                }
-            }
-        }
-        if (invalid)
-            return -2;
-
-        buffer += read;
-        length -= (size_t)read;
-    }
-    return 1;
+    struct pollfd item = { .fd = fd, .events = events };
+    int ready = poll(&item, 1, 25);
+    if (ready < 0 && errno == EINTR)
+        return 0;
+    return ready;
 }
 
-int dbus_unix_write(int fd, const uint8_t *buffer, size_t length,
-                    const struct fd_list *files)
+int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *files)
 {
+    int ready = wait_fd(fd, POLLIN);
+    if (ready <= 0)
+        return ready;
+
+    union {
+        struct cmsghdr alignment;
+        uint8_t bytes[CMSG_SPACE(DBUS_MAX_FDS * sizeof(int))];
+    } control;
+    struct iovec data = { .iov_base = (void *)target, .iov_len = length };
+    struct msghdr message = {
+        .msg_iov = &data,
+        .msg_iovlen = 1,
+        .msg_control = control.bytes,
+        .msg_controllen = sizeof control.bytes,
+    };
+    ssize_t received = recvmsg(fd, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (received < 0 && (errno == EINTR || errno == EAGAIN))
+        return 0;
+    if (received < 0)
+        return -1;
+    if (received == 0)
+        return -3;
+
+    int invalid = (message.msg_flags & MSG_CTRUNC) != 0;
+    for (struct cmsghdr *header = CMSG_FIRSTHDR(&message);
+         header;
+         header = CMSG_NXTHDR(&message, header)) {
+        if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS)
+            continue;
+
+        size_t count = (header->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+        for (size_t i = 0; i < count; i++) {
+            int descriptor;
+            memcpy(&descriptor, CMSG_DATA(header) + i * sizeof(int), sizeof descriptor);
+            if (files && files->count < DBUS_MAX_FDS) {
+                files->descriptors[files->count++] = descriptor;
+            } else {
+                close(descriptor);
+                invalid = 1;
+            }
+        }
+    }
+    return invalid ? -2 : (int)received;
+}
+
+int dbus_unix_write(int fd, uintptr_t source, size_t length, const struct fd_list *files)
+{
+    int ready = wait_fd(fd, POLLOUT);
+    if (ready <= 0)
+        return ready;
+
     uint32_t count = dbus_fds_count(files);
+    ssize_t written;
     if (count > 0) {
         union {
             struct cmsghdr alignment;
             uint8_t bytes[CMSG_SPACE(DBUS_MAX_FDS * sizeof(int))];
         } control;
-        struct iovec data = { .iov_base = (void *)buffer, .iov_len = length };
+        struct iovec data = { .iov_base = (void *)source, .iov_len = length };
         struct msghdr message = {
             .msg_iov = &data,
             .msg_iovlen = 1,
@@ -199,26 +211,12 @@ int dbus_unix_write(int fd, const uint8_t *buffer, size_t length,
         header->cmsg_type = SCM_RIGHTS;
         header->cmsg_len = CMSG_LEN(count * sizeof(int));
         memcpy(CMSG_DATA(header), files->descriptors, count * sizeof(int));
-        ssize_t written;
-        do {
-            written = sendmsg(fd, &message, MSG_NOSIGNAL);
-        } while (written < 0 && errno == EINTR);
-        if (written <= 0)
-            return 0;
-
-        buffer += written;
-        length -= (size_t)written;
+        written = sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } else {
+        written = send(fd, (const void *)source, length, MSG_NOSIGNAL | MSG_DONTWAIT);
     }
 
-    while (length > 0) {
-        ssize_t written = send(fd, buffer, length, MSG_NOSIGNAL);
-        if (written < 0 && errno == EINTR)
-            continue;
-        if (written <= 0)
-            return 0;
-
-        buffer += written;
-        length -= (size_t)written;
-    }
-    return 1;
+    if (written < 0 && (errno == EINTR || errno == EAGAIN))
+        return 0;
+    return written <= 0 ? -1 : (int)written;
 }

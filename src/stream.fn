@@ -100,7 +100,9 @@ task SendOn($outbound own Outbound, $message own Message) OutboundOutcome {
         }
         Some(data): {
             const files = messageFdHandle(message)
-            match unixWrite(writer, data, files) {
+            const shipping = spawn unixWrite(writer.descriptor, writer.fdPassing, $data, files)
+            const shipped = $shipping.wait()
+            match shipped {
                 Err(error): OutboundOutcome { Outbound = .None Value = .Err(error) }
                 Ok: OutboundOutcome {
                     Outbound = .Some(own Outbound { writer = writer serial = next })

@@ -7,11 +7,12 @@ fn fdProbeConnection(path String) own Connection {
     connection
 }
 
-fn fdProbeReceive($connection own Connection) own Message {
+task fdProbeReceive($connection own Connection) own Message {
     var current = connection
     while true {
         const reading = spawn Receive($current)
-        const Outcome { Connection as restored Value } = $reading.wait()
+        const outcome = $reading.wait()
+        const Outcome { Connection as restored Value } = outcome
         const message = Value else { panic("cannot receive D-Bus test message") }
         if message.IsCall() && message.Member == "ReceiveFile" return message
         const next = restored else { panic("D-Bus connection closed before test message") }
@@ -34,11 +35,12 @@ test "a Unix descriptor goes through the bus with its body handle" {
     encoder.Int32(0)
     expect(call.SetArguments("h", $encoder))
     expect(call.AddDescriptor(1))
+    const receiving = spawn fdProbeReceive($target)
     const sending = spawn Send($source, $call)
     const Outcome { Connection as kept Value } = $sending.wait()
     const serial = Value else { panic("cannot send D-Bus test message") }
     expect(serial > 0)
-    var message = fdProbeReceive($target)
+    var message = $receiving.wait()
     expect(message.NoAutoStart)
     expect(message.AllowInteractiveAuthorization)
     expect(message.Signature == "h")
