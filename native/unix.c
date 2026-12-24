@@ -188,6 +188,30 @@ int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *file
     return invalid ? -2 : (int)received;
 }
 
+int dbus_unix_read_line(int fd, uintptr_t target, size_t length)
+{
+    int ready = wait_fd(fd, POLLIN, READ_WAIT_MS);
+    if (ready <= 0)
+        return ready;
+
+    char *line = (char *)target;
+    size_t count = 0;
+    while (count < length) {
+        ssize_t received = recv(fd, line + count, 1, MSG_DONTWAIT);
+        if (received < 0 && errno == EINTR)
+            continue;
+        if (received < 0 && errno == EAGAIN)
+            break;
+        if (received < 0)
+            return -1;
+        if (received == 0)
+            return count > 0 ? (int)count : -3;
+        if (line[count++] == '\n')
+            break;
+    }
+    return (int)count;
+}
+
 int dbus_unix_write(int fd, uintptr_t source, size_t length, const struct fd_list *files)
 {
     int ready = wait_fd(fd, POLLOUT, WRITE_WAIT_MS);

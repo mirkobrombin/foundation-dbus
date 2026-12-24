@@ -70,3 +70,52 @@ test "an aborted connection wakes its reader at once" {
     }
     expect(idleClockNative() - started < 180000000)
 }
+
+fn sendIdle(descriptor i32, content String) void {
+    const sending = spawn unixWrite(descriptor, false, bytes.FromText(content), 0)
+    const sent = $sending.wait()
+    sent else { panic("cannot write to the pair") }
+}
+
+fn lineIdle(descriptor i32) String {
+    const reading = spawn unixLine(descriptor)
+    const read = $reading.wait()
+    const line = read else error { return if error == .Protocol { "protocol" } else { "failed" } }
+    line
+}
+
+test "a handshake line ends at CR LF and leaves what follows" {
+    const pair = openIdlePair()
+    sendIdle(pair.far, "OK 0123\r\nAGREE_UNIX_FD\r\n")
+    expect(lineIdle(pair.near) == "OK 0123")
+    expect(lineIdle(pair.near) == "AGREE_UNIX_FD")
+}
+
+test "a handshake line can come in pieces" {
+    const pair = openIdlePair()
+    const reading = spawn unixLine(pair.near)
+    sendIdle(pair.far, "OK 01")
+    sendIdle(pair.far, "23\r")
+    sendIdle(pair.far, "\n")
+    const read = $reading.wait()
+    const line = read else { panic("the line was refused") }
+    expect(line == "OK 0123")
+}
+
+test "a broken handshake line is refused" {
+    const pair = openIdlePair()
+    sendIdle(pair.far, "OK\rno\r\n")
+    expect(lineIdle(pair.near) == "protocol")
+}
+
+test "a handshake line that never ends is refused" {
+    const pair = openIdlePair()
+    var content = ""
+    var index = 0
+    while index < 64 {
+        content += "abcdefgh"
+        index += 1
+    }
+    sendIdle(pair.far, content)
+    expect(lineIdle(pair.near) == "protocol")
+}

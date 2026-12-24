@@ -42,30 +42,6 @@ struct Outcome<T> {
     Value Result<T, Error>
 }
 
-task unixLine(descriptor i32) Result<String, Error> {
-    var line = text.NewBuilder()
-    var count = 0
-    var cr = false
-    while count < 512 {
-        const reading = spawn unixRead(descriptor, 1, 0)
-        const received = $reading.wait()
-        const data = received else error { return .Err(error) }
-        const byte = data.At(0) else { return .Err(.Protocol) }
-        if cr && byte == 10 {
-            const value = line.Finish() else { return .Err(.Protocol) }
-            return .Ok(value)
-        }
-        if cr || byte > 127 return .Err(.Protocol)
-        if byte == 13 {
-            cr = true
-        } else {
-            discard line.WriteCodePoint(u64.From(byte))
-        }
-        count += 1
-    }
-    .Err(.Protocol)
-}
-
 task dialUnix($path String, abstract bool) Result<unixStream, Error> {
     if text.Contains(path, "\0") return .Err(.Invalid)
     const address = bytes.FromText(path + "\0")

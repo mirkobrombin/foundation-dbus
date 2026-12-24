@@ -2,6 +2,7 @@ package dbus
 
 import std.bytes
 import std.concurrent
+import std.text
 
 extern c fn allocate(count usize, size usize) *void as calloc
 extern c fn release(memory *void) void as free
@@ -12,6 +13,8 @@ extern c fn nativeAbort(fd i32) i32 as dbus_unix_abort
 extern c fn nativeDup(fd i32) i32 as dbus_fd_dup
 @blocking
 extern c fn nativeRead(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_read
+@blocking
+extern c fn nativeReadLine(fd i32, buffer usize, length usize) i32 as dbus_unix_read_line
 @blocking
 extern c fn nativeWrite(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_write
 extern c fn nativeNewFds() usize as dbus_fds_new
@@ -102,4 +105,55 @@ task unixRead(descriptor i32, size u64, files usize) Result<own bytes.Bytes, Err
         const data = bytes.CopyFromRaw(pointerCast<*const u8>(buffer.pointer), size) else { return .Err(.Io) }
         return .Ok($data)
     }
+}
+
+// Reads one handshake line and nothing after it, without its ending.
+task unixLine(descriptor i32) Result<String, Error> {
+    const limit usize = 512
+    const buffer = wireBufferOf(512) else { return .Err(.Io) }
+    const address = pointerAddress(buffer.pointer)
+    var count usize = 0
+    while count < limit {
+        const read = nativeReadLine(descriptor, address + count, limit - count)
+        if read == -3 return .Err(.Closed)
+        if read < 0 return .Err(.Io)
+        if read == 0 continue
+        const added = usize.From(read) else { return .Err(.Io) }
+        count += added
+        // SAFETY: nativeReadLine filled the first count bytes of the buffer.
+        unsafe {
+            const data = bytes.CopyFromRaw(pointerCast<*const u8>(buffer.pointer), u64.From(count)) else {
+                return .Err(.Io)
+            }
+            const line = handshakeLine(data) else { return .Err(.Protocol) }
+            match line {
+                Some(value): { return .Ok(value) }
+                None: {}
+            }
+        }
+    }
+    .Err(.Protocol)
+}
+
+// Returns the line once CR LF ends it, nothing while it is incomplete, or an error when it is invalid.
+fn handshakeLine(data bytes.Bytes) Result<Option<String>, Error> {
+    var line = text.NewBuilder()
+    var ending = false
+    var index u64 = 0
+    while index < 512 {
+        const byte = data.At(index) else { return .Ok(.None) }
+        if ending {
+            if byte != 10 return .Err(.Protocol)
+            const value = line.Finish() else { return .Err(.Protocol) }
+            return .Ok(.Some(value))
+        }
+        if byte > 127 return .Err(.Protocol)
+        if byte == 13 {
+            ending = true
+        } else {
+            discard line.WriteCodePoint(u64.From(byte))
+        }
+        index += 1
+    }
+    .Ok(.None)
 }
