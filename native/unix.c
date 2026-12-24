@@ -130,10 +130,12 @@ int dbus_unix_abort(int fd)
     return shutdown(fd, SHUT_RDWR) == 0;
 }
 
-static int wait_fd(int fd, short events)
+enum { READ_WAIT_MS = 250, WRITE_WAIT_MS = 25 };
+
+static int wait_fd(int fd, short events, int milliseconds)
 {
     struct pollfd item = { .fd = fd, .events = events };
-    int ready = poll(&item, 1, 25);
+    int ready = poll(&item, 1, milliseconds);
     if (ready < 0 && errno == EINTR)
         return 0;
     return ready;
@@ -141,7 +143,7 @@ static int wait_fd(int fd, short events)
 
 int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *files)
 {
-    int ready = wait_fd(fd, POLLIN);
+    int ready = wait_fd(fd, POLLIN, READ_WAIT_MS);
     if (ready <= 0)
         return ready;
 
@@ -188,7 +190,7 @@ int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *file
 
 int dbus_unix_write(int fd, uintptr_t source, size_t length, const struct fd_list *files)
 {
-    int ready = wait_fd(fd, POLLOUT);
+    int ready = wait_fd(fd, POLLOUT, WRITE_WAIT_MS);
     if (ready <= 0)
         return ready;
 

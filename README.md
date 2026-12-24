@@ -24,7 +24,7 @@ A D-Bus client for Foundation. It uses a Unix socket and passes file descriptors
 ## Use
 
 ```
-dependency dbus ^0.1.7 registry foundation
+dependency dbus ^0.1.8 registry foundation
 ```
 
 ```foundation

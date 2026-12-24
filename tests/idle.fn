@@ -1,0 +1,72 @@
+package dbus
+
+import std.bytes
+
+extern c fn idlePairNative(domain i32, kind i32, protocol i32, pair usize) i32 as socketpair
+extern c fn idleClockNative() u64 as foundation_runtime_time_monotonic_nanoseconds
+
+struct idlePair {
+    near i32
+    far i32
+
+    fn drop(&self) void {
+        nativeClose(self.near, -1)
+        nativeClose(self.far, -1)
+    }
+}
+
+fn openIdlePair() idlePair {
+    const buffer = wireBufferOf(8) else { panic("cannot allocate the pair") }
+    if idlePairNative(1, 1, 0, pointerAddress(buffer.pointer)) != 0 { panic("cannot open a socket pair") }
+    // SAFETY: socketpair wrote two descriptors of four bytes each.
+    unsafe {
+        const data = bytes.CopyFromRaw(pointerCast<*const u8>(buffer.pointer), 8) else { panic("cannot read the pair") }
+        const near = data.At(0) else { panic("no first descriptor") }
+        const far = data.At(4) else { panic("no second descriptor") }
+        const first = i32.From(near) else { panic("the first descriptor is too large") }
+        const second = i32.From(far) else { panic("the second descriptor is too large") }
+        return idlePair { near = first far = second }
+    }
+}
+
+task idleWait(descriptor i32) i32 {
+    const buffer = wireBufferOf(1) else { return -9 }
+    const read = nativeRead(descriptor, pointerAddress(buffer.pointer), 1, 0)
+    discard buffer
+    read
+}
+
+task idleAbort(descriptor i32) void {
+    const Channel { sender receiver } = channel<i32>(0)
+    select {
+        const got = receiver.receive(): discard got
+        timeout 40.milliseconds: {}
+        else error: discard error
+    }
+    discard sender
+    discard nativeAbort(descriptor)
+}
+
+test "a reader without messages sleeps instead of asking again and again" {
+    const pair = openIdlePair()
+    const started = idleClockNative()
+    const waiting = spawn idleWait(pair.near)
+    expect($waiting.wait() == 0)
+    expect(idleClockNative() - started >= 200000000)
+}
+
+test "an aborted connection wakes its reader at once" {
+    const pair = openIdlePair()
+    const started = idleClockNative()
+    const reading = spawn unixRead(pair.near, 1, 0)
+    const stopping = spawn idleAbort(pair.near)
+    $stopping.wait()
+    match $reading.wait() {
+        Ok(data): {
+            discard data
+            fail("the reader found data")
+        }
+        Err(error): expect(error == .Closed)
+    }
+    expect(idleClockNative() - started < 180000000)
+}
