@@ -328,3 +328,33 @@ test "marshalled arguments read back as GDBus reads them" {
 test "maybe values have no D-Bus form" {
     expect(marshalled("(just 1,)") == "encode failed")
 }
+
+test "a picture of a million bytes goes through the wire whole" {
+    var picture = gvariant.NewArray()
+    var index u64 = 0
+    while index < 1000000 {
+        picture.Add(gvariant.Byte(index % 251))
+        index += 1
+    }
+    const pixels = picture.Array("y")
+    var body = gvariant.NewArray()
+    body.Add(pixels.Copy())
+    const arguments = body.Tuple()
+    const made = NewEncoder() else {
+        expect(false)
+        return
+    }
+    var writer = made
+    expect(EncodeArguments(&writer, arguments) == "ay")
+    const wire = writer.Finish() else {
+        expect(false)
+        return
+    }
+    const size = wire.Len() else { 0 }
+    expect(size == 1000004)
+    var decoder = NewDecoder($wire, false)
+    const back = DecodeArguments(&decoder, "ay")
+    expect(!decoder.Failed() && decoder.Remaining() == 0)
+    const same = gvariant.Print(back, false) == gvariant.Print(arguments, false)
+    expect(same)
+}

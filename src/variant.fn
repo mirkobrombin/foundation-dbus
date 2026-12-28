@@ -29,6 +29,11 @@ fn encodeMembers(&encoder Encoder, value gvariant.Variant) void {
 fn encodeArray(&encoder Encoder, value gvariant.Variant) void {
     const element = gvariant.ElementType(value.Type())
     const mark = encoder.BeginArray(AlignmentOf(element))
+    if fixedWire(typeCode(element)) > 0 {
+        encoder.Raw(value.Bytes())
+        encoder.EndArray(mark)
+        return
+    }
     var index u64 = 0
     while index < value.Len() {
         EncodeValue(&encoder, value.Child(index))
@@ -118,9 +123,33 @@ fn decodeWide(&decoder Decoder, code u64) gvariant.Variant {
     gvariant.Double(decoder.Double())
 }
 
+// Reads an array of numbers whole: both forms lay it out the same way.
+fn decodeNumbers(
+    &decoder Decoder,
+    kind String,
+    end u64,
+    width u64
+) gvariant.Variant {
+    if !decoder.failed && (end - decoder.position) % width != 0 {
+        decoder.failed = true
+    }
+    const part = decoder.raw(end) else {
+        return gvariant.Unit()
+    }
+    const value = gvariant.FromBytes(kind, part) else {
+        decoder.failed = true
+        return gvariant.Unit()
+    }
+    value
+}
+
 fn decodeArray(&decoder Decoder, kind String) gvariant.Variant {
     const element = gvariant.ElementType(kind)
     const end = decoder.BeginArray(AlignmentOf(element))
+    const width = fixedWire(typeCode(element))
+    if width > 0 && !decoder.bigEndian {
+        return decodeNumbers(&decoder, kind, end, width)
+    }
     var builder = gvariant.NewArray()
     while decoder.More(end) {
         builder.Add(DecodeValue(&decoder, element))

@@ -152,6 +152,17 @@ struct Decoder {
         value
     }
 
+    // Takes the bytes up to an offset, as they are.
+    fn raw(&self, end u64) Option<own bytes.Bytes> {
+        if self.failed || end < self.position return .None
+        const part = self.data.Slice(self.position, end) else {
+            self.failed = true
+            return .None
+        }
+        self.position = end
+        .Some(part)
+    }
+
     // Reads a length-prefixed UTF-8 string.
     fn String(&self) String {
         const size = self.integer(4)

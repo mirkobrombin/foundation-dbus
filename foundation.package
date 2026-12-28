@@ -1,11 +1,11 @@
 format foundation.package/v1
 name dbus
-version 0.1.9
+version 0.1.10
 language 1
 fcs strict
 source src
 test_source tests
-dependency gvariant ^0.1.0 registry foundation
+dependency gvariant ^0.1.1 registry foundation
 native_source native/real.c target linux
 native_source native/unix.c target linux
 foreign c dbus-native 0.1.5 path native abi c/v1
