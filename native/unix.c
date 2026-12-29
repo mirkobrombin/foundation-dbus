@@ -2,10 +2,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -130,7 +133,112 @@ int dbus_unix_abort(int fd)
     return shutdown(fd, SHUT_RDWR) == 0;
 }
 
-enum { READ_WAIT_MS = 250, WRITE_WAIT_MS = 25 };
+enum { WRITE_WAIT_MS = 25 };
+
+struct fdn_reactor_operation;
+void fdn_reactor_complete(struct fdn_reactor_operation *operation, int32_t status);
+
+struct waiter {
+    struct waiter *next;
+    struct fdn_reactor_operation *operation;
+    int fd;
+};
+
+static pthread_mutex_t waiters_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct waiter *waiters;
+static int waiters_epoll = -1;
+
+/* Unlinks a waiter that is still registered and returns its operation. The lock is held. */
+static struct fdn_reactor_operation *take_waiter(const struct waiter *wanted,
+                                                 const struct fdn_reactor_operation *operation)
+{
+    for (struct waiter **slot = &waiters; *slot; slot = &(*slot)->next) {
+        struct waiter *item = *slot;
+        if (item != wanted && item->operation != operation)
+            continue;
+
+        struct fdn_reactor_operation *found = item->operation;
+        epoll_ctl(waiters_epoll, EPOLL_CTL_DEL, item->fd, NULL);
+        *slot = item->next;
+        free(item);
+        return found;
+    }
+    return NULL;
+}
+
+static void *watch_waiters(void *unused)
+{
+    (void)unused;
+    struct epoll_event events[16];
+    for (;;) {
+        int count = epoll_wait(waiters_epoll, events, 16, -1);
+        for (int i = 0; i < count; i++) {
+            pthread_mutex_lock(&waiters_lock);
+            struct fdn_reactor_operation *ready = take_waiter(events[i].data.ptr, NULL);
+            pthread_mutex_unlock(&waiters_lock);
+            if (ready)
+                fdn_reactor_complete(ready, 1);
+        }
+    }
+    return NULL;
+}
+
+/* Starts the one thread that sleeps for every idle connection. The lock is held. */
+static int start_watching(void)
+{
+    if (waiters_epoll >= 0)
+        return 1;
+
+    int created = epoll_create1(EPOLL_CLOEXEC);
+    if (created < 0)
+        return 0;
+    waiters_epoll = created;
+
+    sigset_t all, previous;
+    pthread_t thread;
+    sigfillset(&all);
+    pthread_sigmask(SIG_SETMASK, &all, &previous);
+    int failed = pthread_create(&thread, NULL, watch_waiters, NULL);
+    pthread_sigmask(SIG_SETMASK, &previous, NULL);
+    if (failed) {
+        close(created);
+        waiters_epoll = -1;
+        return 0;
+    }
+    pthread_detach(thread);
+    return 1;
+}
+
+/* Completes with 1 once the socket has something to read or is closed, with 0 when cancelled. */
+void dbus_unix_ready_start(int fd, struct fdn_reactor_operation *operation)
+{
+    struct waiter *item = malloc(sizeof *item);
+    int started = 0;
+    if (item) {
+        pthread_mutex_lock(&waiters_lock);
+        struct epoll_event event = { .events = EPOLLIN | EPOLLRDHUP | EPOLLONESHOT,
+                                     .data.ptr = item };
+        if (start_watching() && epoll_ctl(waiters_epoll, EPOLL_CTL_ADD, fd, &event) == 0) {
+            *item = (struct waiter) { .next = waiters, .operation = operation, .fd = fd };
+            waiters = item;
+            started = 1;
+        }
+        pthread_mutex_unlock(&waiters_lock);
+    }
+    if (!started) {
+        free(item);
+        fdn_reactor_complete(operation, -1);
+    }
+}
+
+void dbus_unix_ready_cancel(struct fdn_reactor_operation *operation)
+{
+    pthread_mutex_lock(&waiters_lock);
+    struct fdn_reactor_operation *cancelled = take_waiter(NULL, operation);
+    pthread_mutex_unlock(&waiters_lock);
+    if (cancelled)
+        fdn_reactor_complete(cancelled, 0);
+}
 
 static int wait_fd(int fd, short events, int milliseconds)
 {
@@ -141,12 +249,9 @@ static int wait_fd(int fd, short events, int milliseconds)
     return ready;
 }
 
+/* Takes what the socket holds, 0 when it holds nothing yet. */
 int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *files)
 {
-    int ready = wait_fd(fd, POLLIN, READ_WAIT_MS);
-    if (ready <= 0)
-        return ready;
-
     union {
         struct cmsghdr alignment;
         uint8_t bytes[CMSG_SPACE(DBUS_MAX_FDS * sizeof(int))];
@@ -190,10 +295,6 @@ int dbus_unix_read(int fd, uintptr_t target, size_t length, struct fd_list *file
 
 int dbus_unix_read_line(int fd, uintptr_t target, size_t length)
 {
-    int ready = wait_fd(fd, POLLIN, READ_WAIT_MS);
-    if (ready <= 0)
-        return ready;
-
     char *line = (char *)target;
     size_t count = 0;
     while (count < length) {

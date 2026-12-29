@@ -30,10 +30,31 @@ fn openIdlePair() idlePair {
 }
 
 task idleWait(descriptor i32) i32 {
-    const buffer = wireBufferOf(1) else { return -9 }
-    const read = nativeRead(descriptor, pointerAddress(buffer.pointer), 1, 0)
-    discard buffer
-    read
+    const ready = nativeReady(descriptor)
+    ready
+}
+
+task idlePause() void {
+    const Channel { sender receiver } = channel<i32>(0)
+    select {
+        const got = receiver.receive(): discard got
+        timeout 40.milliseconds: {}
+        else error: discard error
+    }
+    discard sender
+}
+
+task idleSend(descriptor i32) void {
+    const Channel { sender receiver } = channel<i32>(0)
+    select {
+        const got = receiver.receive(): discard got
+        timeout 700.milliseconds: {}
+        else error: discard error
+    }
+    discard sender
+    const sending = spawn unixWrite(descriptor, false, bytes.FromText("x"), 0)
+    const sent = $sending.wait()
+    sent else { panic("cannot write to the pair") }
 }
 
 task idleAbort(descriptor i32) void {
@@ -47,12 +68,24 @@ task idleAbort(descriptor i32) void {
     discard nativeAbort(descriptor)
 }
 
-test "a reader without messages sleeps instead of asking again and again" {
+test "a reader without messages sleeps until one comes" {
     const pair = openIdlePair()
     const started = idleClockNative()
     const waiting = spawn idleWait(pair.near)
-    expect($waiting.wait() == 0)
-    expect(idleClockNative() - started >= 200000000)
+    const sending = spawn idleSend(pair.far)
+    expect($waiting.wait() == 1)
+    expect(idleClockNative() - started >= 690000000)
+    $sending.wait()
+}
+
+test "a cancelled reader stops at once" {
+    const pair = openIdlePair()
+    const started = idleClockNative()
+    const waiting = spawn idleWait(pair.near)
+    const pausing = spawn idlePause()
+    $pausing.wait()
+    discard waiting
+    expect(idleClockNative() - started < 180000000)
 }
 
 test "an aborted connection wakes its reader at once" {

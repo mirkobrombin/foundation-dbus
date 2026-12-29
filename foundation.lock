@@ -1,7 +1,7 @@
 format foundation.lock/v1
-root dbus 0.1.10
+root dbus 0.1.11
 target linux
-foreign c dbus-native 0.1.5 path native abi c/v1 sha256:0ed3a1378e6af187240f8abf7cd4613845bd1c26997d35b623483cc2eaef5f12
+foreign c dbus-native 0.1.6 path native abi c/v1 sha256:68fead4bf10bd6f187dfade9feb5dd8cb7e9159352e5d8c9c2b1d08dace7e0c0
 package gvariant 0.1.1 sha256:771ba50221812a378aa59c5fcd2e2110d223f196119d28a4e7db605f5593029f registry foundation
 package reals 0.1.5 sha256:d3367b4b3f477dd2f021b2acf5dca46ae6a6b8dfa79ae07d300cbed926de5551 registry foundation
 package texts 0.1.15 sha256:961d67d441c18041d282dbe616d643eba360eaa2ec1671c8c41671858d9e9abe registry foundation

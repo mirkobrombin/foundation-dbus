@@ -239,6 +239,9 @@ task readWire($reader unixStream) wireRead {
     const handle = nativeNewFds()
     if handle == 0 return wireRead { reader = reader value = .Err(.Io) }
     const files = descriptorList { handle = handle }
+    // Waiting here once per message lets the other tasks run while a peer sends many.
+    const waiting = nativeReady(reader.descriptor)
+    if waiting < 0 return wireRead { reader = reader value = .Err(.Io) }
     const readingHead = spawn unixRead(reader.descriptor, PreambleSize(), handle)
     const receivedHead = $readingHead.wait()
     const head = receivedHead else error {
