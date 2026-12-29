@@ -11,9 +11,9 @@ extern c fn nativeConnect(path usize, abstract u32) i32 as dbus_unix_connect
 extern c fn nativeClose(fd i32, direction i32) void as dbus_unix_close
 extern c fn nativeAbort(fd i32) i32 as dbus_unix_abort
 extern c fn nativeDup(fd i32) i32 as dbus_fd_dup
-@blocking
+@callback(cancel = dbus_unix_ready_cancel)
+extern c fn nativeReady(fd i32) i32 as dbus_unix_ready_start
 extern c fn nativeRead(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_read
-@blocking
 extern c fn nativeReadLine(fd i32, buffer usize, length usize) i32 as dbus_unix_read_line
 @blocking
 extern c fn nativeWrite(fd i32, buffer usize, length usize, files usize) i32 as dbus_unix_write
@@ -97,6 +97,12 @@ task unixRead(descriptor i32, size u64, files usize) Result<own bytes.Bytes, Err
         if read == -2 return .Err(.Protocol)
         if read == -3 return .Err(.Closed)
         if read < 0 return .Err(.Io)
+        if read == 0 {
+            const ready = nativeReady(descriptor)
+            if ready == 0 return .Err(.Closed)
+            if ready < 0 return .Err(.Io)
+            continue
+        }
         const count = usize.From(read) else { return .Err(.Io) }
         offset += count
     }
@@ -117,7 +123,12 @@ task unixLine(descriptor i32) Result<String, Error> {
         const read = nativeReadLine(descriptor, address + count, limit - count)
         if read == -3 return .Err(.Closed)
         if read < 0 return .Err(.Io)
-        if read == 0 continue
+        if read == 0 {
+            const ready = nativeReady(descriptor)
+            if ready == 0 return .Err(.Closed)
+            if ready < 0 return .Err(.Io)
+            continue
+        }
         const added = usize.From(read) else { return .Err(.Io) }
         count += added
         // SAFETY: nativeReadLine filled the first count bytes of the buffer.
